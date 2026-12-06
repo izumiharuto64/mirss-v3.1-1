@@ -1,47 +1,38 @@
 """
 ================================================================================
-MiRSS - Misskey MiAuth連携 RSSリーダー (Python サーバー実装)
+MiRSS - Misskey MiAuth連携 RSSリーダー (API サーバー実装)
 ================================================================================
-ブラウザ側の CORS 制限や localStorage 依存を解消するため、Python 側で以下を
-統合処理するシングルファイルサーバーアプリケーションです。
-
-主な機能:
-1. SQLite データベースによるユーザー・MiAuthセッション・購読フィード・記事状態管理
-2. サーバーサイドでの RSS 2.0 / Atom フィード取得・XMLパース（CORSプロキシ不要）
-3. バックグラウンドタスクによる継続的なRSS取得（定期ポーリング）
-4. アカウント単位でのフィード・記事状態・同期メタデータの同期機能
-5. MiAuth 認証フローの開始・コールバック検証・トークン保存
-6. Misskey API (`/api/notes/create`) 連携による記事シェア（ノート投稿）
-7. ライトモード / ダークモード対応の Web UI（`/` に配信）および REST API
+SQLite データベース、RSS/Atom 取得、MiAuth 認証、Misskey ノート投稿、
+および状態同期のための REST API を提供します。
 
 実行方法:
   pip install fastapi uvicorn httpx
   python main.py
-  ブラウザで http://127.0.0.1:8000 にアクセスしてください。
 ================================================================================
 """
 
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
-import html
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import hashlib
+import html
 import os
 import re
 import sqlite3
 import threading
-import uuid
-from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 from urllib.parse import quote, urlparse
+import uuid
 import xml.etree.ElementTree as ET
 
-import httpx
-import uvicorn
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+import httpx
 from pydantic import BaseModel, Field
+import uvicorn
 
 # ==============================================================================
 # 設定・定数
@@ -51,8 +42,11 @@ APP_PORT = int(os.getenv("MIRSS_PORT", "8000"))
 BASE_URL = os.getenv("MIRSS_BASE_URL", f"http://{APP_HOST}:{APP_PORT}")
 DB_PATH = os.getenv("MIRSS_DB_PATH", "mirss.db")
 HTTP_TIMEOUT_SECONDS = float(os.getenv("MIRSS_HTTP_TIMEOUT", "12.0"))
-POLL_INTERVAL_SECONDS = max(30, int(os.getenv("MIRSS_POLL_INTERVAL_SECONDS", "300")))
-CLIENT_SYNC_INTERVAL_MS = max(15000, int(os.getenv("MIRSS_CLIENT_SYNC_INTERVAL_MS", "60000")))
+CORS_ORIGINS = [
+    origin.strip()
+    for origin in os.getenv("MIRSS_CORS_ORIGINS", "*").split(",")
+    if origin.strip()
+]
 
 # 任意の事前APIキー／固定トークン指定用スロット（環境変数 MIRSS_MIAUTH_API_KEY で設定可能）
 MIAUTH_API_KEY = os.getenv("MIRSS_MIAUTH_API_KEY", "").strip()
@@ -94,6 +88,7 @@ def _get_feed_fetch_lock(feed_url: str) -> asyncio.Lock:
 class MiAuthStartRequest(BaseModel):
     host: str = Field(default="misskey.io", min_length=1, max_length=255, description="Misskeyインスタンスのホスト名")
     api_key: str = Field(default="", max_length=512, description="任意のMiAuth APIキー / トークン")
+    callback_url: str = Field(default="", max_length=2048, description="認証完了後のリダイレクト先URL")
 
 
 class MiAuthCallbackRequest(BaseModel):
@@ -327,7 +322,6 @@ class DatabaseManager:
         if not user:
             raise RuntimeError("ユーザー情報の保存後に取得できませんでした")
 
-        # 新規ユーザーの場合は初期サンプルフィード・記事を投入
         if not self.get_feeds(user_key):
             self._seed_initial_data(user_key)
 
@@ -345,13 +339,6 @@ class DatabaseManager:
                 data = dict(row)
                 data["is_demo"] = bool(data["is_demo"])
                 return data
-
-    def get_all_user_keys(self) -> List[str]:
-        """継続的なRSS取得対象となる全アカウントの user_key 一覧を返す。"""
-        with DB_LOCK:
-            with self._connect() as conn:
-                rows = conn.execute("SELECT user_key FROM users ORDER BY created_at ASC").fetchall()
-                return [str(r["user_key"]) for r in rows]
 
     def mark_user_synced(self, user_key: str) -> Optional[str]:
         """アカウントの最終同期日時を更新して返す。"""
@@ -377,9 +364,9 @@ class DatabaseManager:
             (
                 "art_welcome_1",
                 "feed_misskey",
-                "MiRSS（Python版）へようこそ！サーバー側でRSSを取得・管理します",
+                "MiRSS（API版）へようこそ！サーバー側でRSSを取得・管理します",
                 "https://misskey-hub.net/",
-                "ブラウザのCORSプロキシに頼らず、Pythonサーバーが直接RSS/Atomフィードを取得してSQLiteに保存します。MiAuthで連携したMisskeyアカウントからそのままノート投稿も可能です。",
+                "Python APIサーバーがRSS/Atomフィードを取得してSQLiteに保存します。MiAuthで連携したMisskeyアカウントからノート投稿も可能です。",
                 datetime.fromtimestamp(now_ts - 1800, tz=timezone.utc).isoformat(),
                 0,
                 1,
@@ -387,9 +374,9 @@ class DatabaseManager:
             (
                 "art_welcome_2",
                 "feed_zenn",
-                "Python (FastAPI + SQLite) と Misskey MiAuth によるWebアプリ構築",
+                "Python (FastAPI + SQLite) と Misskey MiAuth によるバックエンド構築",
                 "https://zenn.dev/",
-                "MiAuthのセッション生成からコールバック検証、アクセストークンを使った /api/notes/create 呼び出しまでをPythonバックエンドで一貫して処理する構成です。",
+                "MiAuthのセッション生成からコールバック検証、アクセストークンを使った /api/notes/create 呼び出しまでをPythonバックエンドで一貫して処理します。",
                 datetime.fromtimestamp(now_ts - 7200, tz=timezone.utc).isoformat(),
                 0,
                 0,
@@ -611,7 +598,7 @@ db = DatabaseManager(DB_PATH)
 
 
 # ==============================================================================
-# RSS / Atom フィード取得・パース処理（サーバーサイド）
+# RSS / Atom フィード取得・パース処理（リクエスト単位）
 # ==============================================================================
 def _clean_html_text(raw_html: str) -> str:
     """HTMLタグと余分な空白を除去してプレーンテキストにする。"""
@@ -634,8 +621,6 @@ def _parse_iso_date(date_str: Optional[str]) -> str:
         return dt.astimezone(timezone.utc).isoformat()
     except ValueError:
         pass
-
-    from email.utils import parsedate_to_datetime
 
     try:
         dt = parsedate_to_datetime(cleaned)
@@ -689,7 +674,6 @@ async def fetch_and_parse_feed(feed_url: str) -> Dict[str, Any]:
     feed_title = ""
 
     if root_tag == "feed":
-        # Atom フィード
         feed_title = _find_child_text(root, ["title"]) or feed_url
         for entry in root:
             if _local_name(entry.tag) != "entry" or len(items) >= 20:
@@ -720,7 +704,6 @@ async def fetch_and_parse_feed(feed_url: str) -> Dict[str, Any]:
                 }
             )
     else:
-        # RSS 2.0 / RSS 1.0 (RDF)
         channel = None
         if root_tag in ("rss", "rdf"):
             for child in root:
@@ -763,7 +746,7 @@ async def fetch_and_parse_feed(feed_url: str) -> Dict[str, Any]:
 
 
 async def refresh_user_feeds(user_key: str) -> Dict[str, Any]:
-    """指定ユーザーの購読フィードを順次取得し、新着記事をDBへ反映する。"""
+    """指定ユーザーの購読フィードを取得し、新着記事をDBへ反映する。"""
     feeds = db.get_feeds(user_key)
     total_added = 0
     errors: List[str] = []
@@ -789,26 +772,6 @@ async def refresh_user_feeds(user_key: str) -> Dict[str, Any]:
     }
 
 
-async def continuous_rss_poller(stop_event: asyncio.Event, interval_seconds: int) -> None:
-    """バックグラウンドで全ユーザーのRSSフィードを継続的に取得するループ。"""
-    while not stop_event.is_set():
-        try:
-            await asyncio.wait_for(stop_event.wait(), timeout=interval_seconds)
-            break
-        except asyncio.TimeoutError:
-            pass
-
-        user_keys = db.get_all_user_keys()
-        for user_key in user_keys:
-            if stop_event.is_set():
-                break
-            try:
-                await refresh_user_feeds(user_key)
-                db.mark_user_synced(user_key)
-            except Exception as exc:
-                print(f"[RSS Poller] Error syncing user '{user_key}': {exc}")
-
-
 # ==============================================================================
 # Misskey MiAuth & API クライアント
 # ==============================================================================
@@ -819,6 +782,16 @@ def normalize_misskey_host(raw_host: str) -> str:
     if not cleaned or not re.match(r"^[a-z0-9.-]+(:\d+)?$", cleaned):
         raise ValueError("有効なMisskeyインスタンスのホスト名を入力してください。")
     return cleaned
+
+
+def normalize_callback_url(raw_callback: str, session_id: str) -> str:
+    candidate = raw_callback.strip()
+    if candidate:
+        parsed = urlparse(candidate)
+        if parsed.scheme in ("http", "https") and parsed.netloc:
+            sep = "&" if parsed.query else "?"
+            return f"{candidate}{sep}session={quote(session_id)}"
+    return f"{BASE_URL}/?session={quote(session_id)}"
 
 
 async def verify_miauth_session(host: str, session_id: str) -> Dict[str, Any]:
@@ -868,7 +841,7 @@ async def create_misskey_note(user: Dict[str, Any], text: str) -> Dict[str, Any]
 
 
 def build_user_snapshot(user_key: str) -> Dict[str, Any]:
-    """アクセス制御済みユーザー情報・購読フィード・記事一覧のスナップショットを生成する。"""
+    """ユーザー情報・購読フィード・記事一覧のスナップショットを生成する。"""
     user = db.get_user(user_key)
     if not user:
         raise HTTPException(status_code=404, detail="ユーザーが見つかりません。")
@@ -885,917 +858,17 @@ def build_user_snapshot(user_key: str) -> Dict[str, Any]:
 
 
 # ==============================================================================
-# Web UI HTML（ライトモード / ダークモード対応）
-# ==============================================================================
-FRONTEND_HTML = """<!DOCTYPE html>
-<html lang="ja" class="dark">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>MiRSS - Misskey連携 RSSリーダー (Python Edition)</title>
-    <script src="https://cdn.tailwindcss.com"></script>
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Noto+Sans+JP:wght@400;500;700&display=swap" rel="stylesheet">
-    <script src="https://unpkg.com/lucide@latest"></script>
-    <script>
-        tailwind.config = {
-            darkMode: 'class',
-            theme: {
-                extend: {
-                    fontFamily: {
-                        sans: ['Inter', 'Noto Sans JP', 'sans-serif'],
-                    },
-                    colors: {
-                        misskey: {
-                            DEFAULT: '#86b300',
-                            hover: '#739900',
-                            light: '#a3d900',
-                            bg: '#16171a',
-                            panel: '#1f2125',
-                            border: '#2e3138',
-                            lightBg: '#f4f6f8',
-                            lightPanel: '#ffffff',
-                            lightBorder: '#e2e8f0'
-                        }
-                    }
-                }
-            }
-        }
-    </script>
-    <style>
-        ::-webkit-scrollbar { width: 6px; height: 6px; }
-        ::-webkit-scrollbar-track { background: transparent; }
-        ::-webkit-scrollbar-thumb { background: rgba(148, 163, 184, 0.35); border-radius: 9999px; }
-        ::-webkit-scrollbar-thumb:hover { background: rgba(148, 163, 184, 0.55); }
-    </style>
-</head>
-<body class="bg-misskey-lightBg text-slate-800 dark:bg-misskey-bg dark:text-slate-100 min-h-screen flex flex-col antialiased transition-colors duration-200">
-
-    <!-- 通知トースト -->
-    <div id="toast-container" class="fixed bottom-4 right-4 z-50 flex flex-col gap-2 max-w-sm w-full pointer-events-none px-4 sm:px-0"></div>
-
-    <!-- ログイン / MiAuth 認証画面 -->
-    <div id="auth-view" class="flex-1 flex flex-col items-center justify-center p-4 relative">
-        <div class="absolute top-4 right-4 sm:top-6 sm:right-6">
-            <div class="inline-flex items-center p-1 rounded-2xl bg-white dark:bg-misskey-panel border border-misskey-lightBorder dark:border-misskey-border shadow-sm">
-                <button type="button" onclick="setTheme('light')" id="auth-theme-light" class="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold transition">
-                    <i data-lucide="sun" class="w-3.5 h-3.5"></i>
-                    <span>ライト</span>
-                </button>
-                <button type="button" onclick="setTheme('dark')" id="auth-theme-dark" class="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold transition">
-                    <i data-lucide="moon" class="w-3.5 h-3.5"></i>
-                    <span>ダーク</span>
-                </button>
-            </div>
-        </div>
-
-        <div class="max-w-md w-full bg-misskey-lightPanel dark:bg-misskey-panel rounded-3xl shadow-xl border border-misskey-lightBorder dark:border-misskey-border p-6 sm:p-8">
-            <div class="text-center mb-7">
-                <div class="inline-flex items-center justify-center w-16 h-16 rounded-2xl bg-misskey/15 text-misskey mb-4 ring-1 ring-misskey/20">
-                    <i data-lucide="rss" class="w-8 h-8"></i>
-                </div>
-                <h1 class="text-2xl font-bold tracking-tight text-slate-900 dark:text-white">MiRSS</h1>
-                <p class="text-sm text-slate-500 dark:text-slate-400 mt-1">
-                    Python (FastAPI + SQLite) バックエンド版 RSSリーダー
-                </p>
-            </div>
-
-            <div id="auth-loading" class="hidden text-center py-8">
-                <div class="inline-block animate-spin rounded-full h-10 w-10 border-4 border-misskey border-t-transparent mb-4"></div>
-                <p class="font-medium text-slate-700 dark:text-slate-200">Misskeyの認証をサーバーで確認中...</p>
-                <p class="text-xs text-slate-500 mt-1" id="auth-loading-host"></p>
-            </div>
-
-            <form id="miauth-form" class="space-y-5">
-                <div>
-                    <label for="instance-input" class="block text-sm font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
-                        Misskeyインスタンスのドメイン
-                    </label>
-                    <div class="relative">
-                        <span class="absolute inset-y-0 left-0 pl-3.5 flex items-center text-slate-400 text-sm select-none font-medium">
-                            https://
-                        </span>
-                        <input
-                            type="text"
-                            id="instance-input"
-                            placeholder="misskey.io"
-                            value="misskey.io"
-                            required
-                            class="w-full pl-16 pr-4 py-3 rounded-xl bg-slate-50 dark:bg-misskey-bg border border-slate-300 dark:border-misskey-border text-slate-900 dark:text-white focus:ring-2 focus:ring-misskey focus:border-misskey outline-none text-sm"
-                        >
-                    </div>
-                    <div class="flex flex-wrap gap-1.5 mt-2.5">
-                        <button type="button" onclick="setInstance('misskey.io')" class="text-xs px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-misskey-bg hover:bg-misskey/15 hover:text-misskey text-slate-600 dark:text-slate-400 font-medium">misskey.io</button>
-                        <button type="button" onclick="setInstance('misskey.design')" class="text-xs px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-misskey-bg hover:bg-misskey/15 hover:text-misskey text-slate-600 dark:text-slate-400 font-medium">misskey.design</button>
-                        <button type="button" onclick="setInstance('nijimiss.moe')" class="text-xs px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-misskey-bg hover:bg-misskey/15 hover:text-misskey text-slate-600 dark:text-slate-400 font-medium">nijimiss.moe</button>
-                    </div>
-                </div>
-
-                <div>
-                    <label for="miauth-api-key-input" class="block text-sm font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
-                        MiAuth用 APIキー / トークン（任意）
-                    </label>
-                    <input
-                        type="password"
-                        id="miauth-api-key-input"
-                        placeholder="未入力の場合はMiAuth認可後に自動取得されます"
-                        class="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-misskey-bg border border-slate-300 dark:border-misskey-border text-slate-900 dark:text-white focus:ring-2 focus:ring-misskey focus:border-misskey outline-none text-sm"
-                    >
-                </div>
-
-                <button
-                    type="submit"
-                    class="w-full py-3 px-4 rounded-xl bg-misskey hover:bg-misskey-hover text-white font-semibold shadow-md shadow-misskey/25 flex items-center justify-center gap-2 transition"
-                >
-                    <i data-lucide="log-in" class="w-5 h-5"></i>
-                    <span>MiAuthでログイン / 登録</span>
-                </button>
-            </form>
-
-            <div class="mt-6 pt-5 border-t border-slate-200 dark:border-misskey-border text-center">
-                <p class="text-xs text-slate-500 dark:text-slate-400 mb-2.5">
-                    ローカル検証やUI確認用アカウント
-                </p>
-                <button
-                    type="button"
-                    onclick="loginDemoMode()"
-                    class="w-full py-2.5 px-4 rounded-xl border border-slate-300 dark:border-misskey-border bg-white dark:bg-misskey-bg/40 hover:bg-slate-50 dark:hover:bg-slate-800 text-sm font-medium text-slate-700 dark:text-slate-300 flex items-center justify-center gap-2 transition"
-                >
-                    <i data-lucide="sparkles" class="w-4 h-4 text-misskey"></i>
-                    <span>デモアカウントでログイン</span>
-                </button>
-            </div>
-        </div>
-    </div>
-
-    <!-- メインアプリ画面 -->
-    <div id="app-view" class="hidden flex-1 flex flex-col h-screen overflow-hidden">
-        <header class="h-16 bg-misskey-lightPanel dark:bg-misskey-panel border-b border-misskey-lightBorder dark:border-misskey-border px-4 flex items-center justify-between shrink-0 z-20">
-            <div class="flex items-center gap-3">
-                <button onclick="toggleSidebar()" class="lg:hidden p-2 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300">
-                    <i data-lucide="menu" class="w-5 h-5"></i>
-                </button>
-                <div class="flex items-center gap-2.5">
-                    <div class="w-9 h-9 rounded-xl bg-misskey/15 text-misskey flex items-center justify-center">
-                        <i data-lucide="rss" class="w-5 h-5"></i>
-                    </div>
-                    <span class="font-bold text-lg tracking-tight text-slate-900 dark:text-white hidden sm:inline">MiRSS</span>
-                </div>
-            </div>
-
-            <div class="flex-1 max-w-md mx-3 sm:mx-4">
-                <div class="relative">
-                    <i data-lucide="search" class="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400"></i>
-                    <input
-                        type="text"
-                        id="search-input"
-                        oninput="renderArticles()"
-                        placeholder="記事タイトルや内容を検索..."
-                        class="w-full pl-10 pr-4 py-2 rounded-xl bg-slate-100 dark:bg-misskey-bg border border-transparent focus:border-misskey focus:bg-white dark:focus:bg-misskey-bg text-slate-900 dark:text-white outline-none text-sm"
-                    >
-                </div>
-            </div>
-
-            <div class="flex items-center gap-2">
-                <button onclick="syncAccountNow()" id="sync-btn" title="アカウントとフィードを同期" class="p-2.5 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 transition">
-                    <i data-lucide="refresh-cw" class="w-5 h-5"></i>
-                </button>
-
-                <div class="flex items-center p-1 rounded-xl bg-slate-100 dark:bg-misskey-bg border border-slate-200/80 dark:border-misskey-border">
-                    <button type="button" onclick="setTheme('light')" id="nav-theme-light" class="p-1.5 rounded-lg text-xs transition" aria-label="ライトモード">
-                        <i data-lucide="sun" class="w-4 h-4"></i>
-                    </button>
-                    <button type="button" onclick="setTheme('dark')" id="nav-theme-dark" class="p-1.5 rounded-lg text-xs transition" aria-label="ダークモード">
-                        <i data-lucide="moon" class="w-4 h-4"></i>
-                    </button>
-                </div>
-
-                <div class="relative" id="user-menu-container">
-                    <button onclick="toggleUserDropdown()" class="flex items-center gap-2 p-1.5 pr-3 rounded-xl bg-slate-50 dark:bg-misskey-bg/50 hover:bg-slate-100 dark:hover:bg-slate-800 border border-misskey-lightBorder dark:border-misskey-border">
-                        <img id="user-avatar" src="https://placehold.co/64x64/86b300/ffffff?text=M" alt="Avatar" class="w-7 h-7 rounded-lg object-cover">
-                        <div class="text-left hidden md:block">
-                            <div id="user-name" class="text-xs font-bold text-slate-800 dark:text-slate-100 leading-tight max-w-[100px] truncate">User</div>
-                            <div id="user-handle" class="text-[10px] text-slate-500 dark:text-slate-400 leading-tight max-w-[100px] truncate">@user@misskey.io</div>
-                        </div>
-                        <i data-lucide="chevron-down" class="w-3.5 h-3.5 text-slate-400"></i>
-                    </button>
-
-                    <div id="user-dropdown" class="hidden absolute right-0 mt-2 w-60 bg-misskey-lightPanel dark:bg-misskey-panel rounded-2xl shadow-xl border border-misskey-lightBorder dark:border-misskey-border py-2 z-50">
-                        <div class="px-4 py-2.5 border-b border-slate-100 dark:border-misskey-border">
-                            <p id="dropdown-name" class="text-sm font-bold text-slate-900 dark:text-white truncate">User</p>
-                            <p id="dropdown-handle" class="text-xs text-slate-500 dark:text-slate-400 truncate">@user@misskey.io</p>
-                            <p id="dropdown-synced-at" class="text-[11px] text-slate-400 mt-1 truncate">最終同期: 未同期</p>
-                            <span id="demo-badge" class="hidden inline-block mt-1.5 text-[10px] font-semibold px-2 py-0.5 rounded-full bg-misskey/15 text-misskey">デモモード</span>
-                        </div>
-                        <button onclick="syncAccountNow(); toggleUserDropdown();" class="w-full text-left px-4 py-2.5 text-sm text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-2.5">
-                            <i data-lucide="refresh-cw" class="w-4 h-4 text-misskey"></i>
-                            <span>アカウントを今すぐ同期</span>
-                        </button>
-                        <button onclick="openAddFeedModal(); toggleUserDropdown();" class="w-full text-left px-4 py-2.5 text-sm text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-2.5">
-                            <i data-lucide="plus-circle" class="w-4 h-4 text-misskey"></i>
-                            <span>RSSフィードを追加</span>
-                        </button>
-                        <button onclick="logout()" class="w-full text-left px-4 py-2.5 text-sm text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 flex items-center gap-2.5">
-                            <i data-lucide="log-out" class="w-4 h-4"></i>
-                            <span>ログアウト</span>
-                        </button>
-                    </div>
-                </div>
-            </div>
-        </header>
-
-        <div class="flex-1 flex overflow-hidden relative">
-            <div id="sidebar-overlay" onclick="toggleSidebar()" class="hidden fixed inset-0 bg-slate-900/50 z-20 lg:hidden"></div>
-
-            <aside id="sidebar" class="fixed lg:static inset-y-0 left-0 z-30 w-72 bg-misskey-lightPanel dark:bg-misskey-panel border-r border-misskey-lightBorder dark:border-misskey-border flex flex-col transform -translate-x-full lg:translate-x-0 transition-transform duration-200">
-                <div class="p-4">
-                    <button onclick="openAddFeedModal()" class="w-full py-2.5 px-4 rounded-xl bg-misskey hover:bg-misskey-hover text-white font-semibold text-sm flex items-center justify-center gap-2">
-                        <i data-lucide="plus" class="w-4 h-4"></i>
-                        <span>フィードを追加</span>
-                    </button>
-                </div>
-
-                <div class="px-3 space-y-1">
-                    <button onclick="selectFilter('all')" id="filter-all" class="filter-btn w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-sm font-semibold bg-misskey/15 text-misskey">
-                        <div class="flex items-center gap-2.5">
-                            <i data-lucide="layers" class="w-4 h-4"></i>
-                            <span>すべての記事</span>
-                        </div>
-                        <span id="count-all" class="text-xs px-2 py-0.5 rounded-full bg-misskey/20 font-bold">0</span>
-                    </button>
-                    <button onclick="selectFilter('unread')" id="filter-unread" class="filter-btn w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-sm font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800">
-                        <div class="flex items-center gap-2.5">
-                            <i data-lucide="circle-dot" class="w-4 h-4"></i>
-                            <span>未読のみ</span>
-                        </div>
-                        <span id="count-unread" class="text-xs px-2 py-0.5 rounded-full bg-slate-200 dark:bg-slate-700 font-semibold">0</span>
-                    </button>
-                    <button onclick="selectFilter('starred')" id="filter-starred" class="filter-btn w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-sm font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800">
-                        <div class="flex items-center gap-2.5">
-                            <i data-lucide="star" class="w-4 h-4"></i>
-                            <span>お気に入り</span>
-                        </div>
-                        <span id="count-starred" class="text-xs px-2 py-0.5 rounded-full bg-slate-200 dark:bg-slate-700 font-semibold">0</span>
-                    </button>
-                </div>
-
-                <div class="px-6 pt-5 pb-2">
-                    <span class="text-xs font-bold uppercase tracking-wider text-slate-400">購読中のフィード</span>
-                </div>
-                <div id="feed-list" class="flex-1 overflow-y-auto px-3 pb-4 space-y-1"></div>
-            </aside>
-
-            <main class="flex-1 flex flex-col overflow-hidden bg-misskey-lightBg dark:bg-misskey-bg">
-                <div class="px-4 sm:px-6 py-3.5 bg-white/80 dark:bg-misskey-panel/80 backdrop-blur-md border-b border-misskey-lightBorder dark:border-misskey-border flex items-center justify-between shrink-0">
-                    <div>
-                        <h2 id="current-view-title" class="font-bold text-base sm:text-lg text-slate-900 dark:text-white">すべての記事</h2>
-                        <p id="current-view-subtitle" class="text-xs text-slate-500 dark:text-slate-400">バックグラウンド定期取得およびアカウント同期中</p>
-                    </div>
-                    <button onclick="markAllAsRead()" class="text-xs sm:text-sm px-3 py-1.5 rounded-xl bg-white dark:bg-misskey-bg border border-slate-200 dark:border-misskey-border hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 font-medium flex items-center gap-1.5">
-                        <i data-lucide="check-check" class="w-4 h-4 text-misskey"></i>
-                        <span>すべて既読にする</span>
-                    </button>
-                </div>
-
-                <div id="articles-container" class="flex-1 overflow-y-auto p-4 sm:p-6">
-                    <div id="articles-grid" class="max-w-4xl mx-auto space-y-3"></div>
-                </div>
-            </main>
-        </div>
-    </div>
-
-    <!-- フィード追加モーダル -->
-    <div id="add-feed-modal" class="hidden fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
-        <div class="bg-misskey-lightPanel dark:bg-misskey-panel rounded-2xl max-w-md w-full p-6 border border-misskey-lightBorder dark:border-misskey-border shadow-2xl">
-            <div class="flex items-center justify-between mb-4">
-                <h3 class="text-lg font-bold flex items-center gap-2">
-                    <i data-lucide="rss" class="w-5 h-5 text-misskey"></i>
-                    <span>RSSフィードを追加</span>
-                </h3>
-                <button onclick="closeAddFeedModal()" class="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500">
-                    <i data-lucide="x" class="w-5 h-5"></i>
-                </button>
-            </div>
-            <form id="add-feed-form" class="space-y-4">
-                <div>
-                    <label class="block text-sm font-semibold mb-1.5">RSS / Atom フィードURL</label>
-                    <input type="url" id="feed-url-input" required placeholder="https://zenn.dev/feed" class="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-misskey-bg border border-slate-300 dark:border-misskey-border outline-none text-sm">
-                </div>
-                <div class="flex flex-wrap gap-1.5">
-                    <button type="button" onclick="fillFeedPreset('https://zenn.dev/feed')" class="text-xs px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-misskey-bg hover:bg-misskey/15 hover:text-misskey font-medium">Zenn トレンド</button>
-                    <button type="button" onclick="fillFeedPreset('https://qiita.com/popular-items/feed')" class="text-xs px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-misskey-bg hover:bg-misskey/15 hover:text-misskey font-medium">Qiita 人気記事</button>
-                    <button type="button" onclick="fillFeedPreset('https://b.hatena.ne.jp/hotentry/it.rss')" class="text-xs px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-misskey-bg hover:bg-misskey/15 hover:text-misskey font-medium">はてブ IT</button>
-                </div>
-                <div class="flex justify-end gap-2 pt-2">
-                    <button type="button" onclick="closeAddFeedModal()" class="px-4 py-2 rounded-xl text-sm hover:bg-slate-100 dark:hover:bg-slate-800">キャンセル</button>
-                    <button type="submit" id="add-feed-submit-btn" class="px-5 py-2 rounded-xl bg-misskey hover:bg-misskey-hover text-white text-sm font-semibold">追加する</button>
-                </div>
-            </form>
-        </div>
-    </div>
-
-    <!-- 記事詳細モーダル -->
-    <div id="article-modal" class="hidden fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-slate-900/60 backdrop-blur-xs">
-        <div class="bg-misskey-lightPanel dark:bg-misskey-panel rounded-2xl max-w-2xl w-full max-h-[90vh] flex flex-col border border-misskey-lightBorder dark:border-misskey-border shadow-2xl overflow-hidden">
-            <div class="px-5 py-3.5 border-b border-misskey-lightBorder dark:border-misskey-border flex items-center justify-between shrink-0">
-                <span id="modal-feed-title" class="text-xs font-bold px-2.5 py-1 rounded-lg bg-misskey/15 text-misskey truncate max-w-[200px]">Feed</span>
-                <div class="flex items-center gap-1.5">
-                    <button id="modal-star-btn" onclick="toggleCurrentModalStar()" class="p-2 rounded-xl hover:bg-slate-200/70 dark:hover:bg-slate-800 text-slate-500">
-                        <i data-lucide="star" class="w-4 h-4"></i>
-                    </button>
-                    <a id="modal-external-link" href="#" target="_blank" rel="noopener noreferrer" class="p-2 rounded-xl hover:bg-slate-200/70 dark:hover:bg-slate-800 text-slate-500">
-                        <i data-lucide="external-link" class="w-4 h-4"></i>
-                    </a>
-                    <button onclick="closeArticleModal()" class="p-2 rounded-xl hover:bg-slate-200/70 dark:hover:bg-slate-800 text-slate-500">
-                        <i data-lucide="x" class="w-5 h-5"></i>
-                    </button>
-                </div>
-            </div>
-            <div class="p-5 sm:p-6 overflow-y-auto flex-1 space-y-4">
-                <h1 id="modal-article-title" class="text-xl sm:text-2xl font-bold leading-snug">記事タイトル</h1>
-                <div id="modal-article-date" class="text-xs text-slate-500 flex items-center gap-1"></div>
-                <div id="modal-article-content" class="text-sm sm:text-base text-slate-700 dark:text-slate-300 leading-relaxed pt-3 border-t border-slate-100 dark:border-misskey-border"></div>
-            </div>
-            <div class="p-4 bg-slate-50 dark:bg-misskey-bg border-t border-misskey-lightBorder dark:border-misskey-border shrink-0">
-                <div class="flex flex-col sm:flex-row gap-2">
-                    <input type="text" id="misskey-note-comment" placeholder="感想を添えてMisskeyにノート..." class="flex-1 px-3.5 py-2 rounded-xl bg-white dark:bg-misskey-panel border border-slate-300 dark:border-misskey-border text-sm outline-none focus:ring-2 focus:ring-misskey">
-                    <button onclick="shareToMisskey()" id="share-misskey-btn" class="px-4 py-2 rounded-xl bg-misskey hover:bg-misskey-hover text-white text-sm font-semibold flex items-center justify-center gap-2 shrink-0">
-                        <i data-lucide="send" class="w-4 h-4"></i>
-                        <span>Misskeyにノート</span>
-                    </button>
-                </div>
-            </div>
-        </div>
-    </div>
-
-    <script>
-        const state = {
-            user: null,
-            feeds: [],
-            articles: [],
-            currentFilter: 'all',
-            activeArticleId: null,
-            syncedAt: null,
-            pendingPatches: new Map(),
-            pendingMarkAllReadFilter: null,
-            syncTimerId: null
-        };
-
-        const SESSION_KEY = 'mirss_py_user_key';
-        const THEME_KEY = 'mirss_theme';
-        const CLIENT_SYNC_INTERVAL_MS = __CLIENT_SYNC_INTERVAL_MS__;
-
-        window.addEventListener('DOMContentLoaded', async () => {
-            initTheme();
-            lucide.createIcons();
-
-            const urlParams = new URLSearchParams(window.location.search);
-            const sessionParam = urlParams.get('session');
-
-            if (sessionParam) {
-                await finishMiAuthCallback(sessionParam);
-                return;
-            }
-
-            const savedKey = localStorage.getItem(SESSION_KEY);
-            if (savedKey) {
-                await loadUserState(savedKey);
-                startBackgroundSyncLoop();
-                return;
-            }
-
-            showAuthView();
-        });
-
-        function startBackgroundSyncLoop() {
-            stopBackgroundSyncLoop();
-            state.syncTimerId = window.setInterval(async () => {
-                if (!state.user) return;
-                try {
-                    await syncAccountState({ refreshFeeds: false, silent: true });
-                } catch (_) {
-                    // バックグラウンド同期の軽微な失敗は次回サイクルで再試行
-                }
-            }, CLIENT_SYNC_INTERVAL_MS);
-        }
-
-        function stopBackgroundSyncLoop() {
-            if (state.syncTimerId !== null) {
-                window.clearInterval(state.syncTimerId);
-                state.syncTimerId = null;
-            }
-        }
-
-        function initTheme() {
-            const saved = localStorage.getItem(THEME_KEY);
-            if (saved === 'light' || saved === 'dark') {
-                setTheme(saved, false);
-            } else {
-                setTheme(window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light', false);
-            }
-        }
-
-        function setTheme(mode, persist = true) {
-            if (mode === 'dark') document.documentElement.classList.add('dark');
-            else document.documentElement.classList.remove('dark');
-            if (persist) localStorage.setItem(THEME_KEY, mode);
-            updateThemeButtons(mode);
-        }
-
-        function updateThemeButtons(mode) {
-            const al = document.getElementById('auth-theme-light');
-            const ad = document.getElementById('auth-theme-dark');
-            if (al && ad) {
-                al.className = mode === 'light'
-                    ? 'flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold bg-misskey text-white'
-                    : 'flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium text-slate-500';
-                ad.className = mode === 'dark'
-                    ? 'flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold bg-misskey text-white'
-                    : 'flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium text-slate-400';
-            }
-            const nl = document.getElementById('nav-theme-light');
-            const nd = document.getElementById('nav-theme-dark');
-            if (nl && nd) {
-                nl.className = mode === 'light' ? 'p-1.5 rounded-lg text-xs bg-white text-amber-500 shadow-2xs' : 'p-1.5 rounded-lg text-xs text-slate-400';
-                nd.className = mode === 'dark' ? 'p-1.5 rounded-lg text-xs bg-misskey-panel text-misskey shadow-2xs' : 'p-1.5 rounded-lg text-xs text-slate-500';
-            }
-        }
-
-        function setInstance(domain) {
-            document.getElementById('instance-input').value = domain;
-        }
-
-        document.getElementById('miauth-form').addEventListener('submit', async (e) => {
-            e.preventDefault();
-            const host = document.getElementById('instance-input').value.trim();
-            const apiKey = document.getElementById('miauth-api-key-input').value.trim();
-            try {
-                const res = await fetch('/api/miauth/start', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ host, api_key: apiKey })
-                });
-                const data = await res.json();
-                if (!res.ok) throw new Error(data.detail || 'MiAuth開始エラー');
-                showToast(`${data.host} の認証画面へ移動します...`, 'info');
-                setTimeout(() => { window.location.href = data.auth_url; }, 350);
-            } catch (err) {
-                showToast(err.message, 'error');
-            }
-        });
-
-        async function finishMiAuthCallback(sessionId) {
-            document.getElementById('miauth-form').classList.add('hidden');
-            document.getElementById('auth-loading').classList.remove('hidden');
-            try {
-                const res = await fetch('/api/miauth/callback', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ session_id: sessionId })
-                });
-                const data = await res.json();
-                window.history.replaceState({}, document.title, window.location.pathname);
-                if (!res.ok) throw new Error(data.detail || '認証検証に失敗しました');
-                localStorage.setItem(SESSION_KEY, data.user.user_key);
-                showToast(`ようこそ、${data.user.display_name} さん！`, 'success');
-                await loadUserState(data.user.user_key);
-                startBackgroundSyncLoop();
-            } catch (err) {
-                document.getElementById('auth-loading').classList.add('hidden');
-                document.getElementById('miauth-form').classList.remove('hidden');
-                showToast(err.message, 'error');
-            }
-        }
-
-        async function loginDemoMode() {
-            try {
-                const res = await fetch('/api/auth/demo', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ host: 'misskey.io' })
-                });
-                const data = await res.json();
-                if (!res.ok) throw new Error(data.detail || 'デモログイン失敗');
-                localStorage.setItem(SESSION_KEY, data.user.user_key);
-                showToast('デモアカウントでログインしました', 'success');
-                await loadUserState(data.user.user_key);
-                startBackgroundSyncLoop();
-            } catch (err) {
-                showToast(err.message, 'error');
-            }
-        }
-
-        function logout() {
-            stopBackgroundSyncLoop();
-            state.pendingPatches.clear();
-            state.pendingMarkAllReadFilter = null;
-            localStorage.removeItem(SESSION_KEY);
-            state.user = null;
-            state.feeds = [];
-            state.articles = [];
-            state.syncedAt = null;
-            document.getElementById('user-dropdown').classList.add('hidden');
-            showAuthView();
-        }
-
-        function showAuthView() {
-            document.getElementById('app-view').classList.add('hidden');
-            document.getElementById('auth-view').classList.remove('hidden');
-            document.getElementById('miauth-form').classList.remove('hidden');
-            document.getElementById('auth-loading').classList.add('hidden');
-        }
-
-        function applySnapshot(data) {
-            state.user = data.user;
-            state.feeds = data.feeds || [];
-            state.articles = data.articles || [];
-            state.syncedAt = data.synced_at || data.user?.last_synced_at || null;
-
-            const handle = `@${state.user.username}@${state.user.host}`;
-            document.getElementById('user-name').textContent = state.user.display_name;
-            document.getElementById('user-handle').textContent = handle;
-            document.getElementById('dropdown-name').textContent = state.user.display_name;
-            document.getElementById('dropdown-handle').textContent = handle;
-            document.getElementById('user-avatar').src = state.user.avatar_url;
-            document.getElementById('demo-badge').classList.toggle('hidden', !state.user.is_demo);
-
-            const syncedEl = document.getElementById('dropdown-synced-at');
-            if (syncedEl) {
-                syncedEl.textContent = state.syncedAt
-                    ? `最終同期: ${new Date(state.syncedAt).toLocaleString('ja-JP')}`
-                    : '最終同期: 未同期';
-            }
-
-            renderAll();
-        }
-
-        async function loadUserState(userKey) {
-            const res = await fetch(`/api/sync?user_key=${encodeURIComponent(userKey)}`);
-            if (!res.ok) {
-                localStorage.removeItem(SESSION_KEY);
-                showAuthView();
-                return;
-            }
-            const data = await res.json();
-            document.getElementById('auth-view').classList.add('hidden');
-            document.getElementById('app-view').classList.remove('hidden');
-            applySnapshot(data);
-        }
-
-        async function syncAccountState({ refreshFeeds = false, silent = false } = {}) {
-            if (!state.user) return null;
-            const patches = Array.from(state.pendingPatches.values());
-            const markAllReadFilter = state.pendingMarkAllReadFilter;
-
-            const res = await fetch('/api/sync', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    user_key: state.user.user_key,
-                    refresh_feeds: refreshFeeds,
-                    article_patches: patches,
-                    mark_all_read_filter: markAllReadFilter
-                })
-            });
-            const data = await res.json();
-            if (!res.ok) throw new Error(data.detail || 'アカウント同期に失敗しました');
-
-            state.pendingPatches.clear();
-            state.pendingMarkAllReadFilter = null;
-            applySnapshot(data);
-
-            if (!silent) {
-                const added = data.refresh?.added_articles ?? 0;
-                if (refreshFeeds) {
-                    showToast(added > 0 ? `同期完了（新着 ${added} 件）` : 'アカウントとフィードを同期しました', 'success');
-                } else {
-                    showToast('アカウント状態を同期しました', 'success');
-                }
-            }
-            return data;
-        }
-
-        async function syncAccountNow() {
-            if (!state.user) return;
-            const btn = document.getElementById('sync-btn');
-            btn.classList.add('animate-spin', 'text-misskey');
-            try {
-                await syncAccountState({ refreshFeeds: true, silent: false });
-            } catch (err) {
-                showToast(err.message, 'error');
-            } finally {
-                btn.classList.remove('animate-spin', 'text-misskey');
-            }
-        }
-
-        async function refreshAllFeeds() {
-            await syncAccountNow();
-        }
-
-        document.getElementById('add-feed-form').addEventListener('submit', async (e) => {
-            e.preventDefault();
-            const urlInput = document.getElementById('feed-url-input');
-            const btn = document.getElementById('add-feed-submit-btn');
-            btn.disabled = true;
-            btn.textContent = '取得中...';
-
-            try {
-                const res = await fetch('/api/feeds', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ user_key: state.user.user_key, url: urlInput.value.trim() })
-                });
-                const data = await res.json();
-                if (!res.ok) throw new Error(data.detail || 'フィード追加失敗');
-                urlInput.value = '';
-                closeAddFeedModal();
-                await syncAccountState({ refreshFeeds: false, silent: true });
-                showToast(`「${data.feed.title}」を追加しました（+${data.added_articles}件）`, 'success');
-            } catch (err) {
-                showToast(err.message, 'error');
-            } finally {
-                btn.disabled = false;
-                btn.textContent = '追加する';
-            }
-        });
-
-        async function deleteFeed(feedId, event) {
-            event.stopPropagation();
-            const res = await fetch(`/api/feeds/${encodeURIComponent(feedId)}?user_key=${encodeURIComponent(state.user.user_key)}`, {
-                method: 'DELETE'
-            });
-            if (res.ok) {
-                if (state.currentFilter === feedId) state.currentFilter = 'all';
-                await syncAccountState({ refreshFeeds: false, silent: true });
-                showToast('フィードを削除しました', 'info');
-            }
-        }
-
-        function renderAll() {
-            renderSidebar();
-            renderArticles();
-        }
-
-        function renderSidebar() {
-            document.getElementById('count-all').textContent = state.articles.length;
-            document.getElementById('count-unread').textContent = state.articles.filter(a => !a.is_read).length;
-            document.getElementById('count-starred').textContent = state.articles.filter(a => a.is_starred).length;
-
-            document.querySelectorAll('.filter-btn').forEach(btn => {
-                btn.classList.remove('bg-misskey/15', 'text-misskey', 'font-semibold');
-                btn.classList.add('text-slate-600', 'dark:text-slate-300', 'hover:bg-slate-100', 'dark:hover:bg-slate-800', 'font-medium');
-            });
-            const activeBtn = document.getElementById(`filter-${state.currentFilter}`);
-            if (activeBtn) {
-                activeBtn.classList.add('bg-misskey/15', 'text-misskey', 'font-semibold');
-                activeBtn.classList.remove('text-slate-600', 'dark:text-slate-300', 'hover:bg-slate-100', 'dark:hover:bg-slate-800', 'font-medium');
-            }
-
-            const feedList = document.getElementById('feed-list');
-            feedList.innerHTML = '';
-            state.feeds.forEach(feed => {
-                const unread = state.articles.filter(a => a.feed_id === feed.id && !a.is_read).length;
-                const isActive = state.currentFilter === feed.id;
-                const div = document.createElement('div');
-                div.onclick = () => selectFilter(feed.id);
-                div.className = `group flex items-center justify-between px-3 py-2 rounded-xl text-sm cursor-pointer ${isActive ? 'bg-misskey/15 text-misskey font-semibold' : 'hover:bg-slate-100 dark:hover:bg-slate-800'}`;
-                div.innerHTML = `
-                    <div class="flex items-center gap-2.5 min-w-0 flex-1">
-                        <i data-lucide="rss" class="w-3.5 h-3.5 shrink-0 ${isActive ? 'text-misskey' : 'text-slate-400'}"></i>
-                        <span class="truncate">${escapeHtml(feed.title)}</span>
-                    </div>
-                    <div class="flex items-center gap-1.5 ml-2 shrink-0">
-                        ${unread > 0 ? `<span class="text-xs px-1.5 py-0.5 rounded-full bg-misskey/20 text-misskey font-bold">${unread}</span>` : ''}
-                        <button onclick="deleteFeed('${feed.id}', event)" class="opacity-0 group-hover:opacity-100 p-1 rounded-lg hover:bg-red-100 dark:hover:bg-red-900/40 text-slate-400 hover:text-red-500">
-                            <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
-                        </button>
-                    </div>
-                `;
-                feedList.appendChild(div);
-            });
-            lucide.createIcons();
-        }
-
-        function renderArticles() {
-            const q = document.getElementById('search-input').value.toLowerCase().trim();
-            const list = state.articles.filter(a => {
-                if (state.currentFilter === 'unread' && a.is_read) return false;
-                if (state.currentFilter === 'starred' && !a.is_starred) return false;
-                if (!['all', 'unread', 'starred'].includes(state.currentFilter) && a.feed_id !== state.currentFilter) return false;
-                if (q && !a.title.toLowerCase().includes(q) && !a.description.toLowerCase().includes(q)) return false;
-                return true;
-            });
-
-            const grid = document.getElementById('articles-grid');
-            grid.innerHTML = '';
-            if (list.length === 0) {
-                grid.innerHTML = `<div class="text-center py-14 bg-misskey-lightPanel dark:bg-misskey-panel rounded-2xl border border-misskey-lightBorder dark:border-misskey-border text-slate-500">表示する記事がありません</div>`;
-                return;
-            }
-
-            list.forEach(art => {
-                const feed = state.feeds.find(f => f.id === art.feed_id);
-                const card = document.createElement('article');
-                card.onclick = () => openArticleModal(art.id);
-                card.className = `group bg-misskey-lightPanel dark:bg-misskey-panel rounded-2xl p-4 sm:p-5 border cursor-pointer hover:shadow-md ${art.is_read ? 'border-misskey-lightBorder/70 dark:border-misskey-border/60 opacity-75' : 'border-misskey-lightBorder dark:border-misskey-border border-l-4 border-l-misskey'}`;
-                card.innerHTML = `
-                    <div class="flex items-start justify-between gap-3">
-                        <div class="space-y-1.5 min-w-0 flex-1">
-                            <div class="flex items-center gap-2 text-xs text-slate-500">
-                                <span class="font-bold text-misskey truncate max-w-[180px]">${escapeHtml(feed ? feed.title : 'フィード')}</span>
-                                <span>•</span>
-                                <span>${escapeHtml(new Date(art.pub_date).toLocaleString('ja-JP'))}</span>
-                            </div>
-                            <h3 class="text-base sm:text-lg font-bold group-hover:text-misskey">${escapeHtml(art.title)}</h3>
-                            <p class="text-xs sm:text-sm text-slate-600 dark:text-slate-400 line-clamp-2">${escapeHtml(art.description)}</p>
-                        </div>
-                        <div class="flex items-center gap-1 shrink-0">
-                            <button onclick="toggleStar('${art.id}', event)" class="p-2 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 ${art.is_starred ? 'text-amber-400' : 'text-slate-400'}">
-                                <i data-lucide="star" class="w-4 h-4 ${art.is_starred ? 'fill-amber-400' : ''}"></i>
-                            </button>
-                            <button onclick="toggleRead('${art.id}', event)" class="p-2 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-400 hover:text-misskey">
-                                <i data-lucide="${art.is_read ? 'circle' : 'check-circle-2'}" class="w-4 h-4"></i>
-                            </button>
-                        </div>
-                    </div>
-                `;
-                grid.appendChild(card);
-            });
-            lucide.createIcons();
-        }
-
-        function selectFilter(f) {
-            state.currentFilter = f;
-            renderAll();
-        }
-
-        function queueArticlePatch(articleId, payload) {
-            const prev = state.pendingPatches.get(articleId) || { article_id: articleId };
-            state.pendingPatches.set(articleId, { ...prev, ...payload });
-        }
-
-        async function patchArticle(articleId, payload) {
-            queueArticlePatch(articleId, payload);
-            const res = await fetch('/api/articles/state', {
-                method: 'PATCH',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ user_key: state.user.user_key, article_id: articleId, ...payload })
-            });
-            if (res.ok) {
-                const updated = await res.json();
-                state.pendingPatches.delete(articleId);
-                if (updated.synced_at) state.syncedAt = updated.synced_at;
-                const idx = state.articles.findIndex(a => a.id === articleId);
-                if (idx !== -1) state.articles[idx] = updated.article;
-                renderAll();
-                return updated.article;
-            }
-            return null;
-        }
-
-        async function toggleRead(articleId, event) {
-            if (event) event.stopPropagation();
-            const current = state.articles.find(a => a.id === articleId);
-            if (!current) return;
-            await patchArticle(articleId, { is_read: !current.is_read });
-        }
-
-        async function toggleStar(articleId, event) {
-            if (event) event.stopPropagation();
-            const current = state.articles.find(a => a.id === articleId);
-            if (!current) return;
-            const updated = await patchArticle(articleId, { is_starred: !current.is_starred });
-            if (updated && state.activeArticleId === articleId) updateModalStarIcon(updated.is_starred);
-        }
-
-        async function markAllAsRead() {
-            state.pendingMarkAllReadFilter = state.currentFilter;
-            const res = await fetch('/api/articles/mark-all-read', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ user_key: state.user.user_key, filter_type: state.currentFilter })
-            });
-            if (res.ok) {
-                state.pendingMarkAllReadFilter = null;
-                await syncAccountState({ refreshFeeds: false, silent: true });
-                showToast('既読にしました', 'success');
-            }
-        }
-
-        function openAddFeedModal() { document.getElementById('add-feed-modal').classList.remove('hidden'); }
-        function closeAddFeedModal() { document.getElementById('add-feed-modal').classList.add('hidden'); }
-        function fillFeedPreset(url) { document.getElementById('feed-url-input').value = url; }
-
-        async function openArticleModal(articleId) {
-            const art = state.articles.find(a => a.id === articleId);
-            if (!art) return;
-            state.activeArticleId = articleId;
-            if (!art.is_read) await patchArticle(articleId, { is_read: true });
-
-            const feed = state.feeds.find(f => f.id === art.feed_id);
-            document.getElementById('modal-feed-title').textContent = feed ? feed.title : 'RSS';
-            document.getElementById('modal-article-title').textContent = art.title;
-            document.getElementById('modal-article-date').textContent = new Date(art.pub_date).toLocaleString('ja-JP');
-            document.getElementById('modal-article-content').textContent = art.description || '本文サマリーはありません。';
-            document.getElementById('modal-external-link').href = art.link || '#';
-            document.getElementById('misskey-note-comment').value = '';
-            updateModalStarIcon(art.is_starred);
-            document.getElementById('article-modal').classList.remove('hidden');
-            lucide.createIcons();
-        }
-
-        function closeArticleModal() {
-            document.getElementById('article-modal').classList.add('hidden');
-            state.activeArticleId = null;
-        }
-
-        function toggleCurrentModalStar() {
-            if (state.activeArticleId) toggleStar(state.activeArticleId);
-        }
-
-        function updateModalStarIcon(starred) {
-            const btn = document.getElementById('modal-star-btn');
-            btn.className = starred ? 'p-2 rounded-xl hover:bg-slate-200/70 text-amber-400' : 'p-2 rounded-xl hover:bg-slate-200/70 text-slate-500';
-            btn.innerHTML = `<i data-lucide="star" class="w-4 h-4 ${starred ? 'fill-amber-400' : ''}"></i>`;
-            lucide.createIcons();
-        }
-
-        async function shareToMisskey() {
-            if (!state.activeArticleId || !state.user) return;
-            const comment = document.getElementById('misskey-note-comment').value.trim();
-            const btn = document.getElementById('share-misskey-btn');
-            btn.disabled = true;
-            try {
-                const res = await fetch('/api/misskey/note', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ user_key: state.user.user_key, article_id: state.activeArticleId, comment })
-                });
-                const data = await res.json();
-                if (!res.ok) throw new Error(data.detail || 'ノート投稿失敗');
-                document.getElementById('misskey-note-comment').value = '';
-                showToast(data.demo ? '【デモ】Misskeyにノートしました' : `${state.user.host} にノートしました！`, 'success');
-            } catch (err) {
-                showToast(err.message, 'error');
-            } finally {
-                btn.disabled = false;
-            }
-        }
-
-        function toggleSidebar() {
-            document.getElementById('sidebar').classList.toggle('-translate-x-full');
-            document.getElementById('sidebar-overlay').classList.toggle('hidden');
-        }
-
-        function toggleUserDropdown() {
-            document.getElementById('user-dropdown').classList.toggle('hidden');
-        }
-
-        window.addEventListener('click', (e) => {
-            const c = document.getElementById('user-menu-container');
-            if (c && !c.contains(e.target)) document.getElementById('user-dropdown').classList.add('hidden');
-        });
-
-        function showToast(msg, type = 'info') {
-            const container = document.getElementById('toast-container');
-            const el = document.createElement('div');
-            const palette = { success: 'bg-misskey text-white', error: 'bg-red-600 text-white', info: 'bg-slate-800 text-white' };
-            el.className = `${palette[type] || palette.info} px-4 py-3 rounded-xl shadow-lg text-sm font-medium pointer-events-auto`;
-            el.textContent = msg;
-            container.appendChild(el);
-            setTimeout(() => el.remove(), 3200);
-        }
-
-        function escapeHtml(s) {
-            return (s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-        }
-    </script>
-</body>
-</html>
-""".replace("__CLIENT_SYNC_INTERVAL_MS__", str(CLIENT_SYNC_INTERVAL_MS))
-
-
-# ==============================================================================
 # FastAPI アプリケーション・エンドポイント定義
 # ==============================================================================
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    """継続的なRSS取得バックグラウンドタスクの起動と停止を管理する。"""
-    stop_event = asyncio.Event()
-    poller_task = asyncio.create_task(continuous_rss_poller(stop_event, POLL_INTERVAL_SECONDS))
-    try:
-        yield
-    finally:
-        stop_event.set()
-        poller_task.cancel()
-        try:
-            await poller_task
-        except asyncio.CancelledError:
-            pass
+app = FastAPI(title="MiRSS Python API", version="1.1.0")
 
-
-app = FastAPI(title="MiRSS Python Backend", version="1.1.0", lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=CORS_ORIGINS,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
 def _extract_request_country_code(request: Request) -> str:
@@ -1809,24 +882,18 @@ def _extract_request_country_code(request: Request) -> str:
 
 @app.middleware("http")
 async def block_eu_and_uk_access(request: Request, call_next):
-    """EU諸国およびイギリス（GDPR / UK GDPR適用地域）からのアクセスをHTTP 415で拒否する。"""
+    """EU諸国およびイギリス（GDPR / UK GDPR適用地域）からのアクセスを拒否する。"""
     country_code = _extract_request_country_code(request)
     if country_code in BLOCKED_COUNTRY_CODES:
         return JSONResponse(
-            status_code=415,
+            status_code=451,
             content={
-                "error": "Unsupported Region",
-                "detail": "Access from EU member states and the United Kingdom (GDPR / UK GDPR) is not supported.",
+                "error": "Unavailable For Legal Reasons",
+                "detail": "Access from EU member states and the United Kingdom (GDPR / UK GDPR) is unavailable for legal reasons.",
                 "country": country_code,
             },
         )
     return await call_next(request)
-
-
-@app.get("/", response_class=HTMLResponse)
-async def serve_index() -> HTMLResponse:
-    """Webフロントエンド（ライト/ダークモードUI）を返す。"""
-    return HTMLResponse(content=FRONTEND_HTML)
 
 
 @app.get("/health")
@@ -1834,7 +901,6 @@ async def health_check() -> Dict[str, Any]:
     return {
         "status": "ok",
         "db": DB_PATH,
-        "poll_interval_seconds": POLL_INTERVAL_SECONDS,
     }
 
 
@@ -1851,8 +917,8 @@ async def miauth_start(req: MiAuthStartRequest) -> JSONResponse:
     session_id = str(uuid.uuid4())
     db.create_miauth_session(session_id=session_id, host=host)
 
-    callback_url = quote(f"{BASE_URL}/?session={session_id}", safe="")
-    app_name = quote("MiRSS (Python RSS Reader)", safe="")
+    callback_url = quote(normalize_callback_url(req.callback_url, session_id), safe="")
+    app_name = quote("MiRSS (RSS Reader)", safe="")
     permissions = quote("read:account,write:notes", safe="")
     auth_url = (
         f"https://{host}/miauth/{session_id}"
@@ -1951,7 +1017,7 @@ async def post_account_sync(req: AccountSyncRequest) -> JSONResponse:
 
 @app.post("/api/feeds")
 async def create_feed(req: FeedCreateRequest) -> JSONResponse:
-    """RSS/Atom フィードをサーバー側で取得・検証し、DBへ追加する。"""
+    """RSS/Atom フィードを取得・検証し、DBへ追加する。"""
     user = db.get_user(req.user_key)
     if not user:
         raise HTTPException(status_code=404, detail="ユーザーが見つかりません。")
@@ -1974,7 +1040,7 @@ async def create_feed(req: FeedCreateRequest) -> JSONResponse:
 
 @app.post("/api/feeds/refresh")
 async def refresh_feeds(payload: Dict[str, str]) -> JSONResponse:
-    """登録済みすべてのフィードをサーバー側で再取得する。"""
+    """登録済みすべてのフィードを再取得する。"""
     user_key = payload.get("user_key", "")
     user = db.get_user(user_key)
     if not user:
@@ -2049,5 +1115,5 @@ async def share_article_note(req: ShareNoteRequest) -> JSONResponse:
 
 
 if __name__ == "__main__":
-    print(f"MiRSS Python Server starting on {BASE_URL} (DB: {DB_PATH}, Poll: {POLL_INTERVAL_SECONDS}s)")
+    print(f"MiRSS Python API starting on {BASE_URL} (DB: {DB_PATH})")
     uvicorn.run(app, host=APP_HOST, port=APP_PORT)

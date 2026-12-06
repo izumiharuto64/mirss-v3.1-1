@@ -8,9 +8,11 @@ MiRSS - Misskey MiAuth連携 RSSリーダー (Python サーバー実装)
 主な機能:
 1. SQLite データベースによるユーザー・MiAuthセッション・購読フィード・記事状態管理
 2. サーバーサイドでの RSS 2.0 / Atom フィード取得・XMLパース（CORSプロキシ不要）
-3. MiAuth 認証フローの開始・コールバック検証・トークン保存
-4. Misskey API (`/api/notes/create`) 連携による記事シェア（ノート投稿）
-5. ライトモード / ダークモード対応の Web UI（`/` に配信）および REST API
+3. バックグラウンドタスクによる継続的なRSS取得（定期ポーリング）
+4. アカウント単位でのフィード・記事状態・同期メタデータの同期機能
+5. MiAuth 認証フローの開始・コールバック検証・トークン保存
+6. Misskey API (`/api/notes/create`) 連携による記事シェア（ノート投稿）
+7. ライトモード / ダークモード対応の Web UI（`/` に配信）および REST API
 
 実行方法:
   pip install fastapi uvicorn httpx
@@ -21,10 +23,10 @@ MiRSS - Misskey MiAuth連携 RSSリーダー (Python サーバー実装)
 
 from __future__ import annotations
 
-import base64
+import asyncio
+from contextlib import asynccontextmanager
 import html
 import hashlib
-import json
 import os
 import re
 import sqlite3
@@ -49,6 +51,9 @@ APP_PORT = int(os.getenv("MIRSS_PORT", "8000"))
 BASE_URL = os.getenv("MIRSS_BASE_URL", f"http://{APP_HOST}:{APP_PORT}")
 DB_PATH = os.getenv("MIRSS_DB_PATH", "mirss.db")
 HTTP_TIMEOUT_SECONDS = float(os.getenv("MIRSS_HTTP_TIMEOUT", "12.0"))
+POLL_INTERVAL_SECONDS = max(30, int(os.getenv("MIRSS_POLL_INTERVAL_SECONDS", "300")))
+CLIENT_SYNC_INTERVAL_MS = max(15000, int(os.getenv("MIRSS_CLIENT_SYNC_INTERVAL_MS", "60000")))
+
 # 任意の事前APIキー／固定トークン指定用スロット（環境変数 MIRSS_MIAUTH_API_KEY で設定可能）
 MIAUTH_API_KEY = os.getenv("MIRSS_MIAUTH_API_KEY", "").strip()
 
@@ -69,15 +74,33 @@ COUNTRY_CODE_HEADERS = (
 
 # データベース排他制御用ロック
 DB_LOCK = threading.Lock()
-MIAUTH_API_KEY = os.getenv("MIRSS_MIAUTH_API_KEY", "").strip()
+# フィードURL単位の同時取得防止用ロック
+FETCH_LOCKS_GUARD = threading.Lock()
+FEED_FETCH_LOCKS: Dict[str, asyncio.Lock] = {}
+
+
+def _get_feed_fetch_lock(feed_url: str) -> asyncio.Lock:
+    with FETCH_LOCKS_GUARD:
+        lock = FEED_FETCH_LOCKS.get(feed_url)
+        if lock is None:
+            lock = asyncio.Lock()
+            FEED_FETCH_LOCKS[feed_url] = lock
+        return lock
 
 
 # ==============================================================================
 # Pydantic リクエストモデル定義
 # ==============================================================================
 class MiAuthStartRequest(BaseModel):
-    host: str = Field(..., min_length=1, max_length=255, description="Misskeyインスタンスのホスト名")
+    host: str = Field(default="misskey.io", min_length=1, max_length=255, description="Misskeyインスタンスのホスト名")
     api_key: str = Field(default="", max_length=512, description="任意のMiAuth APIキー / トークン")
+
+
+class MiAuthCallbackRequest(BaseModel):
+    session_id: str = Field(..., min_length=1)
+
+
+class DemoLoginRequest(BaseModel):
     host: str = Field(default="misskey.io", max_length=255)
 
 
@@ -104,6 +127,19 @@ class ShareNoteRequest(BaseModel):
     comment: str = Field(default="", max_length=1000)
 
 
+class SyncArticlePatch(BaseModel):
+    article_id: str = Field(..., min_length=1)
+    is_read: Optional[bool] = None
+    is_starred: Optional[bool] = None
+
+
+class AccountSyncRequest(BaseModel):
+    user_key: str = Field(..., min_length=1)
+    refresh_feeds: bool = Field(default=False)
+    article_patches: List[SyncArticlePatch] = Field(default_factory=list)
+    mark_all_read_filter: Optional[str] = Field(default=None)
+
+
 # ==============================================================================
 # データベース管理クラス（SQLite）
 # ==============================================================================
@@ -121,7 +157,7 @@ class DatabaseManager:
         return conn
 
     def _init_db(self) -> None:
-        """必要なテーブルが存在しない場合に作成する。"""
+        """必要なテーブルが存在しない場合に作成し、既存スキーマの不足列を補完する。"""
         with DB_LOCK:
             with self._connect() as conn:
                 conn.executescript(
@@ -135,6 +171,7 @@ class DatabaseManager:
                         avatar_url TEXT NOT NULL,
                         access_token TEXT NOT NULL,
                         is_demo INTEGER NOT NULL DEFAULT 0,
+                        last_synced_at TEXT,
                         created_at TEXT NOT NULL,
                         updated_at TEXT NOT NULL
                     );
@@ -152,6 +189,7 @@ class DatabaseManager:
                         user_key TEXT NOT NULL,
                         title TEXT NOT NULL,
                         url TEXT NOT NULL,
+                        last_fetched_at TEXT,
                         created_at TEXT NOT NULL,
                         UNIQUE(user_key, url),
                         FOREIGN KEY(user_key) REFERENCES users(user_key) ON DELETE CASCADE
@@ -172,6 +210,17 @@ class DatabaseManager:
                     );
                     """
                 )
+                self._ensure_columns(conn)
+
+    def _ensure_columns(self, conn: sqlite3.Connection) -> None:
+        """既存DBファイルから起動された場合でも同期用カラムが存在することを保証する。"""
+        user_cols = {row["name"] for row in conn.execute("PRAGMA table_info(users)").fetchall()}
+        if "last_synced_at" not in user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN last_synced_at TEXT")
+
+        feed_cols = {row["name"] for row in conn.execute("PRAGMA table_info(feeds)").fetchall()}
+        if "last_fetched_at" not in feed_cols:
+            conn.execute("ALTER TABLE feeds ADD COLUMN last_fetched_at TEXT")
 
     def create_miauth_session(self, session_id: str, host: str) -> None:
         now = datetime.now(timezone.utc).isoformat()
@@ -225,7 +274,7 @@ class DatabaseManager:
         with DB_LOCK:
             with self._connect() as conn:
                 existing = conn.execute(
-                    "SELECT created_at FROM users WHERE user_key = ?",
+                    "SELECT created_at, last_synced_at FROM users WHERE user_key = ?",
                     (user_key,),
                 ).fetchone()
 
@@ -256,8 +305,8 @@ class DatabaseManager:
                         INSERT INTO users (
                             user_key, misskey_user_id, username, display_name,
                             host, avatar_url, access_token, is_demo,
-                            created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            last_synced_at, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             user_key,
@@ -268,6 +317,7 @@ class DatabaseManager:
                             avatar_url,
                             access_token,
                             demo_flag,
+                            now,
                             now,
                             now,
                         ),
@@ -295,6 +345,26 @@ class DatabaseManager:
                 data = dict(row)
                 data["is_demo"] = bool(data["is_demo"])
                 return data
+
+    def get_all_user_keys(self) -> List[str]:
+        """継続的なRSS取得対象となる全アカウントの user_key 一覧を返す。"""
+        with DB_LOCK:
+            with self._connect() as conn:
+                rows = conn.execute("SELECT user_key FROM users ORDER BY created_at ASC").fetchall()
+                return [str(r["user_key"]) for r in rows]
+
+    def mark_user_synced(self, user_key: str) -> Optional[str]:
+        """アカウントの最終同期日時を更新して返す。"""
+        now = datetime.now(timezone.utc).isoformat()
+        with DB_LOCK:
+            with self._connect() as conn:
+                cur = conn.execute(
+                    "UPDATE users SET last_synced_at = ?, updated_at = ? WHERE user_key = ?",
+                    (now, now, user_key),
+                )
+                if cur.rowcount == 0:
+                    return None
+        return now
 
     def _seed_initial_data(self, user_key: str) -> None:
         """初回ログイン・登録ユーザー向けの初期フィードと記事を作成。"""
@@ -332,10 +402,10 @@ class DatabaseManager:
                 for fid, title, url in sample_feeds:
                     conn.execute(
                         """
-                        INSERT OR IGNORE INTO feeds (id, user_key, title, url, created_at)
-                        VALUES (?, ?, ?, ?, ?)
+                        INSERT OR IGNORE INTO feeds (id, user_key, title, url, last_fetched_at, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?)
                         """,
-                        (f"{user_key}:{fid}", user_key, title, url, now_iso),
+                        (f"{user_key}:{fid}", user_key, title, url, now_iso, now_iso),
                     )
                 for aid, fid, title, link, desc, pub_date, is_read, is_starred in sample_articles:
                     conn.execute(
@@ -362,7 +432,12 @@ class DatabaseManager:
         with DB_LOCK:
             with self._connect() as conn:
                 rows = conn.execute(
-                    "SELECT id, title, url, created_at FROM feeds WHERE user_key = ? ORDER BY created_at ASC",
+                    """
+                    SELECT id, title, url, last_fetched_at, created_at
+                    FROM feeds
+                    WHERE user_key = ?
+                    ORDER BY created_at ASC
+                    """,
                     (user_key,),
                 ).fetchall()
                 return [dict(r) for r in rows]
@@ -373,7 +448,7 @@ class DatabaseManager:
         with DB_LOCK:
             with self._connect() as conn:
                 existing = conn.execute(
-                    "SELECT id, title, url, created_at FROM feeds WHERE user_key = ? AND url = ?",
+                    "SELECT id, title, url, last_fetched_at, created_at FROM feeds WHERE user_key = ? AND url = ?",
                     (user_key, url),
                 ).fetchone()
                 if existing:
@@ -381,16 +456,25 @@ class DatabaseManager:
 
                 conn.execute(
                     """
-                    INSERT INTO feeds (id, user_key, title, url, created_at)
-                    VALUES (?, ?, ?, ?, ?)
+                    INSERT INTO feeds (id, user_key, title, url, last_fetched_at, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
                     """,
-                    (feed_id, user_key, title, url, now),
+                    (feed_id, user_key, title, url, now, now),
                 )
                 row = conn.execute(
-                    "SELECT id, title, url, created_at FROM feeds WHERE id = ?",
+                    "SELECT id, title, url, last_fetched_at, created_at FROM feeds WHERE id = ?",
                     (feed_id,),
                 ).fetchone()
                 return dict(row)
+
+    def update_feed_fetched_at(self, user_key: str, feed_id: str, fetched_at: Optional[str] = None) -> None:
+        ts = fetched_at or datetime.now(timezone.utc).isoformat()
+        with DB_LOCK:
+            with self._connect() as conn:
+                conn.execute(
+                    "UPDATE feeds SET last_fetched_at = ? WHERE user_key = ? AND id = ?",
+                    (ts, user_key, feed_id),
+                )
 
     def delete_feed(self, user_key: str, feed_id: str) -> bool:
         with DB_LOCK:
@@ -544,7 +628,6 @@ def _parse_iso_date(date_str: Optional[str]) -> str:
         return datetime.now(timezone.utc).isoformat()
     cleaned = date_str.strip()
     try:
-        # Python 3.11+ の fromisoformat は多くの形式を解釈可能
         dt = datetime.fromisoformat(cleaned.replace("Z", "+00:00"))
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
@@ -552,7 +635,6 @@ def _parse_iso_date(date_str: Optional[str]) -> str:
     except ValueError:
         pass
 
-    # RFC 2822 / 一般的なRSS日付フォーマットを順次試行
     from email.utils import parsedate_to_datetime
 
     try:
@@ -587,14 +669,15 @@ async def fetch_and_parse_feed(feed_url: str) -> Dict[str, Any]:
         raise ValueError("有効な http:// または https:// のURLを指定してください。")
 
     headers = {
-        "User-Agent": "MiRSS-Python-FeedReader/1.0 (+https://github.com/misskey-dev/misskey)",
+        "User-Agent": "MiRSS-Python-FeedReader/1.1 (+https://github.com/misskey-dev/misskey)",
         "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml, */*",
     }
 
-    async with httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS, follow_redirects=True) as client:
-        resp = await client.get(feed_url, headers=headers)
-        resp.raise_for_status()
-        xml_bytes = resp.content
+    async with _get_feed_fetch_lock(feed_url):
+        async with httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS, follow_redirects=True) as client:
+            resp = await client.get(feed_url, headers=headers)
+            resp.raise_for_status()
+            xml_bytes = resp.content
 
     try:
         root = ET.fromstring(xml_bytes)
@@ -639,12 +722,7 @@ async def fetch_and_parse_feed(feed_url: str) -> Dict[str, Any]:
     else:
         # RSS 2.0 / RSS 1.0 (RDF)
         channel = None
-        if root_tag == "rss":
-            for child in root:
-                if _local_name(child.tag) == "channel":
-                    channel = child
-                    break
-        elif root_tag == "rdf":
+        if root_tag in ("rss", "rdf"):
             for child in root:
                 if _local_name(child.tag) == "channel":
                     channel = child
@@ -682,6 +760,53 @@ async def fetch_and_parse_feed(feed_url: str) -> Dict[str, Any]:
             )
 
     return {"title": feed_title, "items": items}
+
+
+async def refresh_user_feeds(user_key: str) -> Dict[str, Any]:
+    """指定ユーザーの購読フィードを順次取得し、新着記事をDBへ反映する。"""
+    feeds = db.get_feeds(user_key)
+    total_added = 0
+    errors: List[str] = []
+    fetched_at = datetime.now(timezone.utc).isoformat()
+
+    for feed in feeds:
+        try:
+            parsed = await fetch_and_parse_feed(feed["url"])
+            added = db.upsert_articles(
+                user_key=user_key,
+                feed_id=feed["id"],
+                parsed_items=parsed["items"],
+            )
+            db.update_feed_fetched_at(user_key=user_key, feed_id=feed["id"], fetched_at=fetched_at)
+            total_added += added
+        except Exception as exc:
+            errors.append(f"{feed['title']}: {exc}")
+
+    return {
+        "added_articles": total_added,
+        "errors": errors,
+        "fetched_at": fetched_at,
+    }
+
+
+async def continuous_rss_poller(stop_event: asyncio.Event, interval_seconds: int) -> None:
+    """バックグラウンドで全ユーザーのRSSフィードを継続的に取得するループ。"""
+    while not stop_event.is_set():
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=interval_seconds)
+            break
+        except asyncio.TimeoutError:
+            pass
+
+        user_keys = db.get_all_user_keys()
+        for user_key in user_keys:
+            if stop_event.is_set():
+                break
+            try:
+                await refresh_user_feeds(user_key)
+                db.mark_user_synced(user_key)
+            except Exception as exc:
+                print(f"[RSS Poller] Error syncing user '{user_key}': {exc}")
 
 
 # ==============================================================================
@@ -740,6 +865,23 @@ async def create_misskey_note(user: Dict[str, Any], text: str) -> Dict[str, Any]
         resp = await client.post(url, json=payload)
         resp.raise_for_status()
         return resp.json()
+
+
+def build_user_snapshot(user_key: str) -> Dict[str, Any]:
+    """アクセス制御済みユーザー情報・購読フィード・記事一覧のスナップショットを生成する。"""
+    user = db.get_user(user_key)
+    if not user:
+        raise HTTPException(status_code=404, detail="ユーザーが見つかりません。")
+
+    safe_user = {k: v for k, v in user.items() if k != "access_token"}
+    feeds = db.get_feeds(user_key)
+    articles = db.get_articles(user_key)
+    return {
+        "user": safe_user,
+        "feeds": feeds,
+        "articles": articles,
+        "synced_at": safe_user.get("last_synced_at"),
+    }
 
 
 # ==============================================================================
@@ -916,7 +1058,7 @@ FRONTEND_HTML = """<!DOCTYPE html>
             </div>
 
             <div class="flex items-center gap-2">
-                <button onclick="refreshAllFeeds()" id="refresh-btn" title="すべてのフィードを更新" class="p-2.5 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 transition">
+                <button onclick="syncAccountNow()" id="sync-btn" title="アカウントとフィードを同期" class="p-2.5 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 transition">
                     <i data-lucide="refresh-cw" class="w-5 h-5"></i>
                 </button>
 
@@ -939,12 +1081,17 @@ FRONTEND_HTML = """<!DOCTYPE html>
                         <i data-lucide="chevron-down" class="w-3.5 h-3.5 text-slate-400"></i>
                     </button>
 
-                    <div id="user-dropdown" class="hidden absolute right-0 mt-2 w-56 bg-misskey-lightPanel dark:bg-misskey-panel rounded-2xl shadow-xl border border-misskey-lightBorder dark:border-misskey-border py-2 z-50">
+                    <div id="user-dropdown" class="hidden absolute right-0 mt-2 w-60 bg-misskey-lightPanel dark:bg-misskey-panel rounded-2xl shadow-xl border border-misskey-lightBorder dark:border-misskey-border py-2 z-50">
                         <div class="px-4 py-2.5 border-b border-slate-100 dark:border-misskey-border">
                             <p id="dropdown-name" class="text-sm font-bold text-slate-900 dark:text-white truncate">User</p>
                             <p id="dropdown-handle" class="text-xs text-slate-500 dark:text-slate-400 truncate">@user@misskey.io</p>
+                            <p id="dropdown-synced-at" class="text-[11px] text-slate-400 mt-1 truncate">最終同期: 未同期</p>
                             <span id="demo-badge" class="hidden inline-block mt-1.5 text-[10px] font-semibold px-2 py-0.5 rounded-full bg-misskey/15 text-misskey">デモモード</span>
                         </div>
+                        <button onclick="syncAccountNow(); toggleUserDropdown();" class="w-full text-left px-4 py-2.5 text-sm text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-2.5">
+                            <i data-lucide="refresh-cw" class="w-4 h-4 text-misskey"></i>
+                            <span>アカウントを今すぐ同期</span>
+                        </button>
                         <button onclick="openAddFeedModal(); toggleUserDropdown();" class="w-full text-left px-4 py-2.5 text-sm text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-2.5">
                             <i data-lucide="plus-circle" class="w-4 h-4 text-misskey"></i>
                             <span>RSSフィードを追加</span>
@@ -1003,7 +1150,7 @@ FRONTEND_HTML = """<!DOCTYPE html>
                 <div class="px-4 sm:px-6 py-3.5 bg-white/80 dark:bg-misskey-panel/80 backdrop-blur-md border-b border-misskey-lightBorder dark:border-misskey-border flex items-center justify-between shrink-0">
                     <div>
                         <h2 id="current-view-title" class="font-bold text-base sm:text-lg text-slate-900 dark:text-white">すべての記事</h2>
-                        <p id="current-view-subtitle" class="text-xs text-slate-500 dark:text-slate-400">サーバーから取得した最新記事</p>
+                        <p id="current-view-subtitle" class="text-xs text-slate-500 dark:text-slate-400">バックグラウンド定期取得およびアカウント同期中</p>
                     </div>
                     <button onclick="markAllAsRead()" class="text-xs sm:text-sm px-3 py-1.5 rounded-xl bg-white dark:bg-misskey-bg border border-slate-200 dark:border-misskey-border hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 font-medium flex items-center gap-1.5">
                         <i data-lucide="check-check" class="w-4 h-4 text-misskey"></i>
@@ -1088,11 +1235,16 @@ FRONTEND_HTML = """<!DOCTYPE html>
             feeds: [],
             articles: [],
             currentFilter: 'all',
-            activeArticleId: null
+            activeArticleId: null,
+            syncedAt: null,
+            pendingPatches: new Map(),
+            pendingMarkAllReadFilter: null,
+            syncTimerId: null
         };
 
         const SESSION_KEY = 'mirss_py_user_key';
         const THEME_KEY = 'mirss_theme';
+        const CLIENT_SYNC_INTERVAL_MS = __CLIENT_SYNC_INTERVAL_MS__;
 
         window.addEventListener('DOMContentLoaded', async () => {
             initTheme();
@@ -1109,11 +1261,31 @@ FRONTEND_HTML = """<!DOCTYPE html>
             const savedKey = localStorage.getItem(SESSION_KEY);
             if (savedKey) {
                 await loadUserState(savedKey);
+                startBackgroundSyncLoop();
                 return;
             }
 
             showAuthView();
         });
+
+        function startBackgroundSyncLoop() {
+            stopBackgroundSyncLoop();
+            state.syncTimerId = window.setInterval(async () => {
+                if (!state.user) return;
+                try {
+                    await syncAccountState({ refreshFeeds: false, silent: true });
+                } catch (_) {
+                    // バックグラウンド同期の軽微な失敗は次回サイクルで再試行
+                }
+            }, CLIENT_SYNC_INTERVAL_MS);
+        }
+
+        function stopBackgroundSyncLoop() {
+            if (state.syncTimerId !== null) {
+                window.clearInterval(state.syncTimerId);
+                state.syncTimerId = null;
+            }
+        }
 
         function initTheme() {
             const saved = localStorage.getItem(THEME_KEY);
@@ -1188,6 +1360,7 @@ FRONTEND_HTML = """<!DOCTYPE html>
                 localStorage.setItem(SESSION_KEY, data.user.user_key);
                 showToast(`ようこそ、${data.user.display_name} さん！`, 'success');
                 await loadUserState(data.user.user_key);
+                startBackgroundSyncLoop();
             } catch (err) {
                 document.getElementById('auth-loading').classList.add('hidden');
                 document.getElementById('miauth-form').classList.remove('hidden');
@@ -1207,16 +1380,21 @@ FRONTEND_HTML = """<!DOCTYPE html>
                 localStorage.setItem(SESSION_KEY, data.user.user_key);
                 showToast('デモアカウントでログインしました', 'success');
                 await loadUserState(data.user.user_key);
+                startBackgroundSyncLoop();
             } catch (err) {
                 showToast(err.message, 'error');
             }
         }
 
         function logout() {
+            stopBackgroundSyncLoop();
+            state.pendingPatches.clear();
+            state.pendingMarkAllReadFilter = null;
             localStorage.removeItem(SESSION_KEY);
             state.user = null;
             state.feeds = [];
             state.articles = [];
+            state.syncedAt = null;
             document.getElementById('user-dropdown').classList.add('hidden');
             showAuthView();
         }
@@ -1228,20 +1406,11 @@ FRONTEND_HTML = """<!DOCTYPE html>
             document.getElementById('auth-loading').classList.add('hidden');
         }
 
-        async function loadUserState(userKey) {
-            const res = await fetch(`/api/state?user_key=${encodeURIComponent(userKey)}`);
-            if (!res.ok) {
-                localStorage.removeItem(SESSION_KEY);
-                showAuthView();
-                return;
-            }
-            const data = await res.json();
+        function applySnapshot(data) {
             state.user = data.user;
-            state.feeds = data.feeds;
-            state.articles = data.articles;
-
-            document.getElementById('auth-view').classList.add('hidden');
-            document.getElementById('app-view').classList.remove('hidden');
+            state.feeds = data.feeds || [];
+            state.articles = data.articles || [];
+            state.syncedAt = data.synced_at || data.user?.last_synced_at || null;
 
             const handle = `@${state.user.username}@${state.user.host}`;
             document.getElementById('user-name').textContent = state.user.display_name;
@@ -1251,7 +1420,77 @@ FRONTEND_HTML = """<!DOCTYPE html>
             document.getElementById('user-avatar').src = state.user.avatar_url;
             document.getElementById('demo-badge').classList.toggle('hidden', !state.user.is_demo);
 
+            const syncedEl = document.getElementById('dropdown-synced-at');
+            if (syncedEl) {
+                syncedEl.textContent = state.syncedAt
+                    ? `最終同期: ${new Date(state.syncedAt).toLocaleString('ja-JP')}`
+                    : '最終同期: 未同期';
+            }
+
             renderAll();
+        }
+
+        async function loadUserState(userKey) {
+            const res = await fetch(`/api/sync?user_key=${encodeURIComponent(userKey)}`);
+            if (!res.ok) {
+                localStorage.removeItem(SESSION_KEY);
+                showAuthView();
+                return;
+            }
+            const data = await res.json();
+            document.getElementById('auth-view').classList.add('hidden');
+            document.getElementById('app-view').classList.remove('hidden');
+            applySnapshot(data);
+        }
+
+        async function syncAccountState({ refreshFeeds = false, silent = false } = {}) {
+            if (!state.user) return null;
+            const patches = Array.from(state.pendingPatches.values());
+            const markAllReadFilter = state.pendingMarkAllReadFilter;
+
+            const res = await fetch('/api/sync', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    user_key: state.user.user_key,
+                    refresh_feeds: refreshFeeds,
+                    article_patches: patches,
+                    mark_all_read_filter: markAllReadFilter
+                })
+            });
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.detail || 'アカウント同期に失敗しました');
+
+            state.pendingPatches.clear();
+            state.pendingMarkAllReadFilter = null;
+            applySnapshot(data);
+
+            if (!silent) {
+                const added = data.refresh?.added_articles ?? 0;
+                if (refreshFeeds) {
+                    showToast(added > 0 ? `同期完了（新着 ${added} 件）` : 'アカウントとフィードを同期しました', 'success');
+                } else {
+                    showToast('アカウント状態を同期しました', 'success');
+                }
+            }
+            return data;
+        }
+
+        async function syncAccountNow() {
+            if (!state.user) return;
+            const btn = document.getElementById('sync-btn');
+            btn.classList.add('animate-spin', 'text-misskey');
+            try {
+                await syncAccountState({ refreshFeeds: true, silent: false });
+            } catch (err) {
+                showToast(err.message, 'error');
+            } finally {
+                btn.classList.remove('animate-spin', 'text-misskey');
+            }
+        }
+
+        async function refreshAllFeeds() {
+            await syncAccountNow();
         }
 
         document.getElementById('add-feed-form').addEventListener('submit', async (e) => {
@@ -1271,7 +1510,7 @@ FRONTEND_HTML = """<!DOCTYPE html>
                 if (!res.ok) throw new Error(data.detail || 'フィード追加失敗');
                 urlInput.value = '';
                 closeAddFeedModal();
-                await loadUserState(state.user.user_key);
+                await syncAccountState({ refreshFeeds: false, silent: true });
                 showToast(`「${data.feed.title}」を追加しました（+${data.added_articles}件）`, 'success');
             } catch (err) {
                 showToast(err.message, 'error');
@@ -1281,27 +1520,6 @@ FRONTEND_HTML = """<!DOCTYPE html>
             }
         });
 
-        async function refreshAllFeeds() {
-            if (!state.user) return;
-            const btn = document.getElementById('refresh-btn');
-            btn.classList.add('animate-spin', 'text-misskey');
-            try {
-                const res = await fetch('/api/feeds/refresh', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ user_key: state.user.user_key })
-                });
-                const data = await res.json();
-                if (!res.ok) throw new Error(data.detail || '更新失敗');
-                await loadUserState(state.user.user_key);
-                showToast(data.added_articles > 0 ? `${data.added_articles}件の新着記事を取得しました` : '最新の状態です', 'success');
-            } catch (err) {
-                showToast(err.message, 'error');
-            } finally {
-                btn.classList.remove('animate-spin', 'text-misskey');
-            }
-        }
-
         async function deleteFeed(feedId, event) {
             event.stopPropagation();
             const res = await fetch(`/api/feeds/${encodeURIComponent(feedId)}?user_key=${encodeURIComponent(state.user.user_key)}`, {
@@ -1309,7 +1527,7 @@ FRONTEND_HTML = """<!DOCTYPE html>
             });
             if (res.ok) {
                 if (state.currentFilter === feedId) state.currentFilter = 'all';
-                await loadUserState(state.user.user_key);
+                await syncAccountState({ refreshFeeds: false, silent: true });
                 showToast('フィードを削除しました', 'info');
             }
         }
@@ -1412,7 +1630,13 @@ FRONTEND_HTML = """<!DOCTYPE html>
             renderAll();
         }
 
+        function queueArticlePatch(articleId, payload) {
+            const prev = state.pendingPatches.get(articleId) || { article_id: articleId };
+            state.pendingPatches.set(articleId, { ...prev, ...payload });
+        }
+
         async function patchArticle(articleId, payload) {
+            queueArticlePatch(articleId, payload);
             const res = await fetch('/api/articles/state', {
                 method: 'PATCH',
                 headers: { 'Content-Type': 'application/json' },
@@ -1420,6 +1644,8 @@ FRONTEND_HTML = """<!DOCTYPE html>
             });
             if (res.ok) {
                 const updated = await res.json();
+                state.pendingPatches.delete(articleId);
+                if (updated.synced_at) state.syncedAt = updated.synced_at;
                 const idx = state.articles.findIndex(a => a.id === articleId);
                 if (idx !== -1) state.articles[idx] = updated.article;
                 renderAll();
@@ -1444,13 +1670,15 @@ FRONTEND_HTML = """<!DOCTYPE html>
         }
 
         async function markAllAsRead() {
+            state.pendingMarkAllReadFilter = state.currentFilter;
             const res = await fetch('/api/articles/mark-all-read', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ user_key: state.user.user_key, filter_type: state.currentFilter })
             });
             if (res.ok) {
-                await loadUserState(state.user.user_key);
+                state.pendingMarkAllReadFilter = null;
+                await syncAccountState({ refreshFeeds: false, silent: true });
                 showToast('既読にしました', 'success');
             }
         }
@@ -1545,13 +1773,29 @@ FRONTEND_HTML = """<!DOCTYPE html>
     </script>
 </body>
 </html>
-"""
+""".replace("__CLIENT_SYNC_INTERVAL_MS__", str(CLIENT_SYNC_INTERVAL_MS))
 
 
 # ==============================================================================
 # FastAPI アプリケーション・エンドポイント定義
 # ==============================================================================
-app = FastAPI(title="MiRSS Python Backend", version="1.0.0")
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """継続的なRSS取得バックグラウンドタスクの起動と停止を管理する。"""
+    stop_event = asyncio.Event()
+    poller_task = asyncio.create_task(continuous_rss_poller(stop_event, POLL_INTERVAL_SECONDS))
+    try:
+        yield
+    finally:
+        stop_event.set()
+        poller_task.cancel()
+        try:
+            await poller_task
+        except asyncio.CancelledError:
+            pass
+
+
+app = FastAPI(title="MiRSS Python Backend", version="1.1.0", lifespan=lifespan)
 
 
 def _extract_request_country_code(request: Request) -> str:
@@ -1586,8 +1830,12 @@ async def serve_index() -> HTMLResponse:
 
 
 @app.get("/health")
-async def health_check() -> Dict[str, str]:
-    return {"status": "ok", "db": DB_PATH}
+async def health_check() -> Dict[str, Any]:
+    return {
+        "status": "ok",
+        "db": DB_PATH,
+        "poll_interval_seconds": POLL_INTERVAL_SECONDS,
+    }
 
 
 @app.post("/api/miauth/start")
@@ -1598,7 +1846,6 @@ async def miauth_start(req: MiAuthStartRequest) -> JSONResponse:
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    # フォーム入力または環境変数 MIAUTH_API_KEY を受け取るスロット
     configured_api_key = req.api_key.strip() or MIAUTH_API_KEY
 
     session_id = str(uuid.uuid4())
@@ -1620,10 +1867,6 @@ async def miauth_start(req: MiAuthStartRequest) -> JSONResponse:
             "has_api_key": bool(configured_api_key),
         }
     )
-
-
-class MiAuthCallbackRequest(BaseModel):
-    session_id: str = Field(..., min_length=1)
 
 
 @app.post("/api/miauth/callback")
@@ -1669,14 +1912,41 @@ async def auth_demo(req: DemoLoginRequest) -> JSONResponse:
 @app.get("/api/state")
 async def get_state(user_key: str = Query(..., min_length=1)) -> JSONResponse:
     """ログイン中ユーザーのプロフィール・購読フィード・記事一覧を取得する。"""
-    user = db.get_user(user_key)
-    if not user:
+    return JSONResponse(build_user_snapshot(user_key))
+
+
+@app.get("/api/sync")
+async def get_account_sync(user_key: str = Query(..., min_length=1)) -> JSONResponse:
+    """アカウントに紐づく最新状態（プロフィール・購読フィード・記事状態・同期時刻）を取得する。"""
+    db.mark_user_synced(user_key)
+    snapshot = build_user_snapshot(user_key)
+    return JSONResponse({"ok": True, **snapshot})
+
+
+@app.post("/api/sync")
+async def post_account_sync(req: AccountSyncRequest) -> JSONResponse:
+    """クライアント側の記事状態変更・一括既読・フィード再取得をアカウント単位で同期する。"""
+    if not db.get_user(req.user_key):
         raise HTTPException(status_code=404, detail="ユーザーが見つかりません。")
 
-    safe_user = {k: v for k, v in user.items() if k != "access_token"}
-    feeds = db.get_feeds(user_key)
-    articles = db.get_articles(user_key)
-    return JSONResponse({"user": safe_user, "feeds": feeds, "articles": articles})
+    for patch in req.article_patches:
+        db.update_article_flags(
+            req.user_key,
+            patch.article_id,
+            is_read=patch.is_read,
+            is_starred=patch.is_starred,
+        )
+
+    if req.mark_all_read_filter:
+        db.mark_all_as_read(req.user_key, filter_type=req.mark_all_read_filter)
+
+    refresh_result: Optional[Dict[str, Any]] = None
+    if req.refresh_feeds:
+        refresh_result = await refresh_user_feeds(req.user_key)
+
+    db.mark_user_synced(req.user_key)
+    snapshot = build_user_snapshot(req.user_key)
+    return JSONResponse({"ok": True, "refresh": refresh_result, **snapshot})
 
 
 @app.post("/api/feeds")
@@ -1694,6 +1964,7 @@ async def create_feed(req: FeedCreateRequest) -> JSONResponse:
             feed_id=feed["id"],
             parsed_items=parsed["items"],
         )
+        db.mark_user_synced(req.user_key)
         return JSONResponse({"ok": True, "feed": feed, "added_articles": added_count})
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1709,22 +1980,16 @@ async def refresh_feeds(payload: Dict[str, str]) -> JSONResponse:
     if not user:
         raise HTTPException(status_code=404, detail="ユーザーが見つかりません。")
 
-    feeds = db.get_feeds(user_key)
-    total_added = 0
-    errors: List[str] = []
-
-    for feed in feeds:
-        try:
-            parsed = await fetch_and_parse_feed(feed["url"])
-            total_added += db.upsert_articles(
-                user_key=user_key,
-                feed_id=feed["id"],
-                parsed_items=parsed["items"],
-            )
-        except Exception as exc:
-            errors.append(f"{feed['title']}: {exc}")
-
-    return JSONResponse({"ok": True, "added_articles": total_added, "errors": errors})
+    result = await refresh_user_feeds(user_key)
+    db.mark_user_synced(user_key)
+    return JSONResponse(
+        {
+            "ok": True,
+            "added_articles": result["added_articles"],
+            "errors": result["errors"],
+            "synced_at": result["fetched_at"],
+        }
+    )
 
 
 @app.delete("/api/feeds/{feed_id}")
@@ -1732,6 +1997,7 @@ async def remove_feed(feed_id: str, user_key: str = Query(..., min_length=1)) ->
     deleted = db.delete_feed(user_key=user_key, feed_id=feed_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="フィードが見つかりません。")
+    db.mark_user_synced(user_key)
     return JSONResponse({"ok": True})
 
 
@@ -1745,13 +2011,15 @@ async def patch_article_state(req: ArticleStateRequest) -> JSONResponse:
     )
     if not article:
         raise HTTPException(status_code=404, detail="記事が見つかりません。")
-    return JSONResponse({"ok": True, "article": article})
+    synced_at = db.mark_user_synced(req.user_key)
+    return JSONResponse({"ok": True, "article": article, "synced_at": synced_at})
 
 
 @app.post("/api/articles/mark-all-read")
 async def mark_all_read_endpoint(req: MarkAllReadRequest) -> JSONResponse:
     updated = db.mark_all_as_read(user_key=req.user_key, filter_type=req.filter_type)
-    return JSONResponse({"ok": True, "updated_count": updated})
+    synced_at = db.mark_user_synced(req.user_key)
+    return JSONResponse({"ok": True, "updated_count": updated, "synced_at": synced_at})
 
 
 @app.post("/api/misskey/note")
@@ -1781,5 +2049,5 @@ async def share_article_note(req: ShareNoteRequest) -> JSONResponse:
 
 
 if __name__ == "__main__":
-    print(f"MiRSS Python Server starting on {BASE_URL} (DB: {DB_PATH})")
+    print(f"MiRSS Python Server starting on {BASE_URL} (DB: {DB_PATH}, Poll: {POLL_INTERVAL_SECONDS}s)")
     uvicorn.run(app, host=APP_HOST, port=APP_PORT)

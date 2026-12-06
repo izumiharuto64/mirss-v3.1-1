@@ -256,7 +256,7 @@
                     <span class="hidden xs:inline sm:inline">終了</span>
                 </button>
 
-                <button onclick="refreshAllFeeds()" id="refresh-btn" title="すべてのフィードを更新" class="p-2 sm:p-2.5 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 shrink-0">
+                <button onclick="refreshAllFeeds()" id="refresh-btn" title="すべてのフィードを今すぐ巡回・更新" class="p-2 sm:p-2.5 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 shrink-0">
                     <i data-lucide="refresh-cw" class="w-4 h-4 sm:w-5 sm:h-5"></i>
                 </button>
 
@@ -282,11 +282,31 @@
                     </button>
 
                     <!-- ドロップダウンメニュー -->
-                    <div id="user-dropdown" class="hidden absolute right-0 mt-2 w-60 bg-misskey-lightPanel dark:bg-misskey-panel rounded-2xl shadow-xl border border-misskey-lightBorder dark:border-misskey-border py-2 z-50">
+                    <div id="user-dropdown" class="hidden absolute right-0 mt-2 w-64 bg-misskey-lightPanel dark:bg-misskey-panel rounded-2xl shadow-xl border border-misskey-lightBorder dark:border-misskey-border py-2 z-50">
                         <div class="px-4 py-2.5 border-b border-slate-100 dark:border-misskey-border">
                             <p id="dropdown-name" class="text-sm font-bold text-slate-900 dark:text-white truncate">User</p>
                             <p id="dropdown-handle" class="text-xs text-slate-500 dark:text-slate-400 truncate">@user@misskey.io</p>
+                            <p id="dropdown-last-crawl" class="text-[11px] text-slate-400 mt-1 truncate">最終巡回: 未実行</p>
                             <span id="demo-badge" class="hidden inline-block mt-1.5 text-[10px] font-semibold px-2 py-0.5 rounded-full bg-misskey/15 text-misskey">プレビューモード動作中</span>
+                        </div>
+                        <div class="px-4 py-2.5 border-b border-slate-100 dark:border-misskey-border flex items-center justify-between gap-2">
+                            <label for="crawl-interval-select" class="text-xs font-semibold text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
+                                <i data-lucide="clock" class="w-3.5 h-3.5 text-misskey"></i>
+                                <span>RSS自動巡回</span>
+                            </label>
+                            <select
+                                id="crawl-interval-select"
+                                onchange="changeCrawlInterval(this.value)"
+                                class="px-2 py-1 rounded-lg bg-slate-100 dark:bg-misskey-bg border border-slate-200 dark:border-misskey-border text-xs font-medium text-slate-800 dark:text-slate-200 outline-none focus:border-misskey"
+                            >
+                                <option value="0">オフ</option>
+                                <option value="60000">1分ごと</option>
+                                <option value="180000">3分ごと</option>
+                                <option value="300000" selected>5分ごと</option>
+                                <option value="600000">10分ごと</option>
+                                <option value="900000">15分ごと</option>
+                                <option value="1800000">30分ごと</option>
+                            </select>
                         </div>
                         <button onclick="openAddFeedModal(); toggleUserDropdown();" class="w-full text-left px-4 py-2.5 text-sm text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-2.5">
                             <i data-lucide="plus-circle" class="w-4 h-4 text-misskey"></i>
@@ -634,7 +654,7 @@
 
                 <hr class="border-slate-200 dark:border-misskey-border">
                 <div class="space-y-1 text-xs font-semibold text-slate-500 dark:text-slate-400">
-                    <p>運営管理者　@izumiharuto@misskey.io</p>
+                    <p>運営管理者 @izumiharuto@misskey.io</p>
                     <p>制定・改定日: 2026年11月19日</p>
                 </div>
             </div>
@@ -725,16 +745,21 @@
         const state = {
             user: null,           // { id, name, username, host, avatarUrl, token, isDemo }
             folders: [],          // [{ id, name, collapsed }]
-            feeds: [],            // [{ id, title, url, folderId }]
+            feeds: [],            // [{ id, title, url, folderId, lastCrawledAt }]
             articles: [],         // [{ id, feedId, title, link, description, pubDate, isRead, isStarred }]
             currentFilter: 'all', // 'all' | 'unread' | 'starred' | 'folder:<id>' | feedId
             activeArticleId: null,
-            movingFeedId: null
+            movingFeedId: null,
+            isCrawling: false,
+            lastCrawlAt: null,
+            crawlTimerId: null
         };
 
         const AUTH_STORAGE_KEY = 'mirss_auth_session';
         const MIAUTH_PENDING_KEY = 'mirss_miauth_pending';
         const THEME_STORAGE_KEY = 'mirss_theme';
+        const CRAWL_INTERVAL_KEY = 'mirss_crawl_interval_ms';
+        const DEFAULT_CRAWL_INTERVAL_MS = 300000; // 5分ごと
         const MAX_STORED_ARTICLES = 300;
         const FETCH_TIMEOUT_MS = 10000;
 
@@ -833,6 +858,7 @@
          */
         window.addEventListener('DOMContentLoaded', async () => {
             initTheme();
+            initCrawlIntervalUI();
             refreshIcons(document);
 
             const restrictedRegion = detectRestrictedEuUkRegion();
@@ -1039,11 +1065,13 @@
         }
 
         function logout() {
+            stopRssCrawler();
             localStorage.removeItem(AUTH_STORAGE_KEY);
             state.user = null;
             state.folders = [];
             state.feeds = [];
             state.articles = [];
+            state.lastCrawlAt = null;
             state.currentFilter = 'all';
             document.getElementById('user-dropdown').classList.add('hidden');
             showAuthView();
@@ -1087,6 +1115,7 @@
             }
 
             loadUserData();
+            startRssCrawler();
             refreshIcons(document.getElementById('app-view'));
         }
 
@@ -1102,10 +1131,13 @@
                     state.folders = Array.isArray(parsed.folders) ? parsed.folders : [];
                     state.feeds = parsed.feeds || [];
                     state.articles = parsed.articles || [];
+                    state.lastCrawlAt = parsed.lastCrawlAt || null;
                 } catch (e) {
                     console.error('データ読み込みエラー:', e);
                 }
             }
+
+            updateCrawlStatusUI();
 
             if (state.feeds.length === 0) {
                 setupInitialSampleFeeds();
@@ -1128,6 +1160,7 @@
                     folders: state.folders,
                     feeds: state.feeds,
                     articles: state.articles,
+                    lastCrawlAt: state.lastCrawlAt,
                     updatedAt: new Date().toISOString()
                 }));
             } catch (err) {
@@ -1165,6 +1198,82 @@
             saveUserData();
             renderAll();
         }
+
+        /**
+         * ============================================================================
+         * RSS 巡回スケジューラー（定期巡回・タブ復帰時補完・多重実行制御）
+         * ============================================================================
+         */
+        function getSavedCrawlIntervalMs() {
+            const raw = localStorage.getItem(CRAWL_INTERVAL_KEY);
+            if (raw === null) return DEFAULT_CRAWL_INTERVAL_MS;
+            const parsed = Number(raw);
+            return Number.isFinite(parsed) && parsed >= 0 ? parsed : DEFAULT_CRAWL_INTERVAL_MS;
+        }
+
+        function initCrawlIntervalUI() {
+            const selectEl = document.getElementById('crawl-interval-select');
+            if (!selectEl) return;
+            const currentMs = String(getSavedCrawlIntervalMs());
+            if ([...selectEl.options].some(opt => opt.value === currentMs)) {
+                selectEl.value = currentMs;
+            }
+        }
+
+        function updateCrawlStatusUI() {
+            const dropdownCrawlEl = document.getElementById('dropdown-last-crawl');
+            if (!dropdownCrawlEl) return;
+            const intervalMs = getSavedCrawlIntervalMs();
+            const intervalLabel = intervalMs > 0 ? `${Math.round(intervalMs / 60000)}分間隔` : 'オフ';
+            if (state.lastCrawlAt) {
+                const timeText = new Date(state.lastCrawlAt).toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' });
+                dropdownCrawlEl.textContent = `最終巡回: ${timeText}（${intervalLabel}）`;
+            } else {
+                dropdownCrawlEl.textContent = `最終巡回: 未実行（${intervalLabel}）`;
+            }
+        }
+
+        function changeCrawlInterval(rawValue) {
+            const ms = Math.max(0, Number(rawValue) || 0);
+            localStorage.setItem(CRAWL_INTERVAL_KEY, String(ms));
+            startRssCrawler();
+            updateCrawlStatusUI();
+            if (ms === 0) {
+                showToast('RSS自動巡回をオフにしました', 'info');
+            } else {
+                showToast(`RSS自動巡回を ${Math.round(ms / 60000)}分ごとに設定しました`, 'success');
+            }
+        }
+
+        function startRssCrawler() {
+            stopRssCrawler();
+            const intervalMs = getSavedCrawlIntervalMs();
+            updateCrawlStatusUI();
+            if (!state.user || intervalMs <= 0) return;
+
+            state.crawlTimerId = window.setInterval(() => {
+                if (!state.user || state.feeds.length === 0) return;
+                refreshAllFeeds({ silent: true });
+            }, intervalMs);
+        }
+
+        function stopRssCrawler() {
+            if (state.crawlTimerId !== null) {
+                window.clearInterval(state.crawlTimerId);
+                state.crawlTimerId = null;
+            }
+        }
+
+        document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState !== 'visible') return;
+            const intervalMs = getSavedCrawlIntervalMs();
+            if (!state.user || intervalMs <= 0 || state.feeds.length === 0) return;
+
+            const lastTs = state.lastCrawlAt ? new Date(state.lastCrawlAt).getTime() : 0;
+            if (!lastTs || Date.now() - lastTs >= intervalMs) {
+                refreshAllFeeds({ silent: true });
+            }
+        });
 
         /**
          * ============================================================================
@@ -1333,8 +1442,9 @@
             try {
                 const { feedTitle, items } = await fetchAndParseRSS(feedUrl);
                 const newFeedId = 'feed_' + Date.now();
+                const crawledIso = new Date().toISOString();
 
-                state.feeds.push({ id: newFeedId, title: feedTitle, url: feedUrl, folderId });
+                state.feeds.push({ id: newFeedId, title: feedTitle, url: feedUrl, folderId, lastCrawledAt: crawledIso });
 
                 items.forEach(item => {
                     if (!state.articles.some(a => a.link === item.link && a.feedId === newFeedId)) {
@@ -1347,6 +1457,8 @@
                     }
                 });
 
+                state.lastCrawlAt = crawledIso;
+                updateCrawlStatusUI();
                 saveUserData();
                 renderAll();
                 closeAddFeedModal();
@@ -1361,37 +1473,57 @@
             }
         });
 
-        async function refreshAllFeeds() {
+        async function refreshAllFeeds(options = {}) {
+            const silent = Boolean(options && options.silent);
             if (state.feeds.length === 0) return;
-
-            const btn = document.getElementById('refresh-btn');
-            btn.classList.add('animate-spin', 'text-misskey');
-
-            let addedCount = 0;
-            for (const feed of state.feeds) {
-                try {
-                    const { items } = await fetchAndParseRSS(feed.url);
-                    items.forEach(item => {
-                        const exists = state.articles.some(a => a.feedId === feed.id && (a.id === item.id || a.link === item.link));
-                        if (!exists) {
-                            state.articles.push({
-                                ...item,
-                                feedId: feed.id,
-                                isRead: false,
-                                isStarred: false
-                            });
-                            addedCount++;
-                        }
-                    });
-                } catch (e) {
-                    console.warn(`フィード更新スキップ (${feed.title}):`, e);
-                }
+            if (state.isCrawling) {
+                if (!silent) showToast('現在フィードを巡回中です...', 'info');
+                return;
             }
 
-            btn.classList.remove('animate-spin', 'text-misskey');
-            saveUserData();
-            renderAll();
-            showToast(addedCount > 0 ? `${addedCount}件の新しい記事を取得しました！` : '最新の状態です', 'success');
+            state.isCrawling = true;
+            const btn = document.getElementById('refresh-btn');
+            if (btn) btn.classList.add('animate-spin', 'text-misskey');
+
+            let addedCount = 0;
+            const crawledIso = new Date().toISOString();
+
+            try {
+                for (const feed of state.feeds) {
+                    try {
+                        const { items } = await fetchAndParseRSS(feed.url);
+                        feed.lastCrawledAt = crawledIso;
+                        items.forEach(item => {
+                            const exists = state.articles.some(a => a.feedId === feed.id && (a.id === item.id || a.link === item.link));
+                            if (!exists) {
+                                state.articles.push({
+                                    ...item,
+                                    feedId: feed.id,
+                                    isRead: false,
+                                    isStarred: false
+                                });
+                                addedCount++;
+                            }
+                        });
+                    } catch (e) {
+                        console.warn(`フィード巡回スキップ (${feed.title}):`, e);
+                    }
+                }
+
+                state.lastCrawlAt = crawledIso;
+                updateCrawlStatusUI();
+                saveUserData();
+                renderAll();
+
+                if (!silent) {
+                    showToast(addedCount > 0 ? `${addedCount}件の新しい記事を取得しました！` : '最新の状態です', 'success');
+                } else if (addedCount > 0) {
+                    showToast(`自動巡回で ${addedCount}件の新着記事を取得しました`, 'success');
+                }
+            } finally {
+                state.isCrawling = false;
+                if (btn) btn.classList.remove('animate-spin', 'text-misskey');
+            }
         }
 
         function deleteFeed(feedId, event) {
@@ -1655,23 +1787,27 @@
 
             const titleEl = document.getElementById('current-view-title');
             const subEl = document.getElementById('current-view-subtitle');
+            const crawlSuffix = state.lastCrawlAt
+                ? ` • 最終巡回 ${new Date(state.lastCrawlAt).toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' })}`
+                : '';
+
             if (state.currentFilter === 'all') {
                 titleEl.textContent = 'すべての記事';
-                subEl.textContent = `全 ${filtered.length} 件の記事`;
+                subEl.textContent = `全 ${filtered.length} 件の記事${crawlSuffix}`;
             } else if (state.currentFilter === 'unread') {
                 titleEl.textContent = '未読の記事';
-                subEl.textContent = `未読 ${filtered.length} 件`;
+                subEl.textContent = `未読 ${filtered.length} 件${crawlSuffix}`;
             } else if (state.currentFilter === 'starred') {
                 titleEl.textContent = 'お気に入り';
-                subEl.textContent = `保存済み ${filtered.length} 件`;
+                subEl.textContent = `保存済み ${filtered.length} 件${crawlSuffix}`;
             } else if (isFolderFilter) {
                 const folder = state.folders.find(f => f.id === targetFolderId);
                 titleEl.textContent = folder ? `フォルダ: ${folder.name}` : 'フォルダ';
-                subEl.textContent = `${folderFeedIdSet.size} フィード • ${filtered.length} 件の記事`;
+                subEl.textContent = `${folderFeedIdSet.size} フィード • ${filtered.length} 件の記事${crawlSuffix}`;
             } else {
                 const feed = state.feeds.find(f => f.id === state.currentFilter);
                 titleEl.textContent = feed ? feed.title : 'フィード';
-                subEl.textContent = feed ? feed.url : '';
+                subEl.textContent = feed ? `${feed.url}${crawlSuffix}` : '';
             }
 
             const gridEl = document.getElementById('articles-grid');

@@ -250,7 +250,6 @@
 
             <!-- 右側アクション（プレビュー終了・更新・ライト/ダーク切替・ユーザープロフィール） -->
             <div class="flex items-center gap-1 sm:gap-2 shrink-0">
-                <!-- デモ/プレビューモード時のみ表示されるワンタッチ終了ボタン -->
                 <button id="exit-preview-btn" onclick="logout()" title="プレビューモードを終了してログイン画面へ戻る" class="hidden px-2 sm:px-3 py-1.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 text-amber-600 dark:text-amber-400 border border-amber-500/30 text-[11px] sm:text-xs font-bold flex items-center gap-1 shrink-0 whitespace-nowrap">
                     <i data-lucide="log-out" class="w-3.5 h-3.5 shrink-0"></i>
                     <span class="hidden xs:inline sm:inline">終了</span>
@@ -312,9 +311,9 @@
                             <i data-lucide="plus-circle" class="w-4 h-4 text-misskey"></i>
                             <span>RSSフィードを追加</span>
                         </button>
-                        <button onclick="openCreateFolderModal(); toggleUserDropdown();" class="w-full text-left px-4 py-2.5 text-sm text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-2.5">
-                            <i data-lucide="folder-plus" class="w-4 h-4 text-misskey"></i>
-                            <span>フォルダを作成</span>
+                        <button onclick="syncWithApi(); toggleUserDropdown();" class="w-full text-left px-4 py-2.5 text-sm text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-2.5">
+                            <i data-lucide="cloud-download" class="w-4 h-4 text-misskey"></i>
+                            <span>サーバーと同期</span>
                         </button>
                         <button onclick="exportUserBackup(); toggleUserDropdown();" class="w-full text-left px-4 py-2.5 text-sm text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-2.5">
                             <i data-lucide="download" class="w-4 h-4 text-slate-400"></i>
@@ -373,14 +372,10 @@
                 </div>
 
                 <div class="px-6 pt-5 pb-2 flex items-center justify-between">
-                    <span class="text-xs font-bold uppercase tracking-wider text-slate-400 dark:text-slate-500">フォルダ / 購読中のフィード</span>
-                    <button onclick="openCreateFolderModal()" title="新しいフォルダを作成" class="p-1 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 dark:text-slate-400 hover:text-misskey flex items-center gap-1 text-xs font-semibold">
-                        <i data-lucide="folder-plus" class="w-4 h-4"></i>
-                        <span>新規</span>
-                    </button>
+                    <span class="text-xs font-bold uppercase tracking-wider text-slate-400 dark:text-slate-500">購読中のフィード</span>
                 </div>
 
-                <!-- 登録フィードリスト（フォルダ階層対応） -->
+                <!-- 登録フィードリスト -->
                 <div id="feed-list" class="flex-1 overflow-y-auto px-3 pb-4 space-y-1">
                     <!-- JSで動的に生成 -->
                 </div>
@@ -437,16 +432,6 @@
                     >
                 </div>
 
-                <div>
-                    <label class="block text-sm font-semibold text-slate-700 dark:text-slate-300 mb-1.5">保存先フォルダ（任意）</label>
-                    <select
-                        id="feed-folder-select"
-                        class="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-misskey-bg border border-slate-300 dark:border-misskey-border text-slate-900 dark:text-white focus:ring-2 focus:ring-misskey outline-none text-sm"
-                    >
-                        <option value="">未分類（フォルダなし）</option>
-                    </select>
-                </div>
-
                 <!-- おすすめプリセットフィード -->
                 <div>
                     <p class="text-xs font-medium text-slate-500 dark:text-slate-400 mb-2">おすすめフィード（クリックで入力）:</p>
@@ -463,20 +448,6 @@
                         <button type="button" onclick="fillFeedPreset('https://www.publickey1.jp/atom.xml')" class="text-xs px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-misskey-bg hover:bg-misskey/15 hover:text-misskey text-slate-700 dark:text-slate-300 font-medium">
                             Publickey
                         </button>
-                    </div>
-                </div>
-
-                <!-- 登録前プレビュー（サンプル表示） -->
-                <div class="p-3 rounded-xl bg-slate-50 dark:bg-misskey-bg/80 border border-slate-200 dark:border-misskey-border">
-                    <p class="text-[11px] font-bold text-slate-400 uppercase tracking-wider mb-1.5">登録前プレビュー（表示イメージ）</p>
-                    <div class="space-y-1">
-                        <div class="flex items-center gap-1.5 text-[11px] text-slate-500">
-                            <span class="font-bold text-misskey">サンプルフィード</span>
-                            <span>•</span>
-                            <span>たった今</span>
-                        </div>
-                        <p class="text-xs font-bold text-slate-800 dark:text-slate-200">フィードを追加すると、このように新着記事カードが並びます</p>
-                        <p class="text-[11px] text-slate-500 dark:text-slate-400 line-clamp-1">記事をクリックして概要を読んだり、Misskeyへ感想付きでノート投稿できます。</p>
                     </div>
                 </div>
 
@@ -563,9 +534,7 @@
             </div>
             <div class="p-5 sm:p-6 overflow-y-auto flex-1 space-y-5 text-sm text-slate-700 dark:text-slate-300 leading-relaxed">
                 <p>本利用規約（以下「本規約」といいます）は、MiRSS（以下「本サービス」といいます）の利用条件を定めるものです。本サービスをご利用いただく際は、Misskey.io の利用規約の考え方・ルールに準拠するとともに、本規約に同意いただいたものとみなします。</p>
-                <p class="text-xs text-slate-500 dark:text-slate-400">※なお、本規約は Misskey.io の規約構成・方針を参考に RSS リーダーサービス向けに作成したドラフトです。実際の公開・運用にあたっては、運営者名・連絡先・準拠法等の必要箇所をご自身の環境に合わせて調整してください。</p>
                 <hr class="border-slate-200 dark:border-misskey-border">
-
                 <section class="space-y-2">
                     <h4 class="font-bold text-base text-slate-900 dark:text-white">第1条（適用範囲・規約の変更）</h4>
                     <ol class="list-decimal list-inside space-y-1">
@@ -573,85 +542,13 @@
                         <li>運営者は、必要と判断した場合、ユーザーへの事前通知なく本規約の内容を変更・改訂することができるものとします。変更後の本規約は、本サービス上に掲載された時点から効力を生じるものとします。</li>
                     </ol>
                 </section>
-
                 <section class="space-y-2">
                     <h4 class="font-bold text-base text-slate-900 dark:text-white">第2条（利用制限地域・GDPR および UK GDPR 適用地域からの利用禁止）</h4>
                     <ol class="list-decimal list-inside space-y-1">
                         <li>本サービスは、欧州連合（EU）一般データ保護規則（GDPR）および英国一般データ保護規則（UK GDPR）を含む現地法規制への対応を行っていないため、<strong>GDPR および UK GDPR が適用される EU 加盟国および英国（イギリス）に居住または所在する方による本サービスの利用および登録を禁止します。</strong></li>
-                        <li>運営者は、GDPR / UK GDPR 適用地域（EU 加盟国および英国）のほか、現地法令により追加的な法的対応・体制整備が求められる地域（例：ロシア連邦、ベトナム社会主義共和国、中華人民共和国等、Misskey.io の利用制限地域に準ずる地域）に居住または所在する方に対して本サービスを提供する意思を有しません。</li>
-                        <li>前二項の地域に居住または所在する方が本サービスにアクセスまたは利用した場合であっても、当該利用者は日本国の法令および本規約の範囲内でのみ権利を行使できることにあらかじめ同意したものとみなします。</li>
                         <li>VPN、プロキシ、トンネリング、匿名化通信、データセンター・クラウド等の経由によって利用制限を回避しようとする行為は禁止します。</li>
                     </ol>
                 </section>
-
-                <section class="space-y-2">
-                    <h4 class="font-bold text-base text-slate-900 dark:text-white">第3条（年齢制限・アカウント連携）</h4>
-                    <ol class="list-decimal list-inside space-y-1">
-                        <li>13歳未満の方による本サービスの利用を禁止します。未成年者が本サービスを利用する場合は、保護者の同意を得たうえで利用してください。</li>
-                        <li>本サービスは、各 Misskey インスタンス（Misskey.io 等）のアカウントを用いた MiAuth 認証により連携します。認証トークンやアカウント情報の管理はユーザー自身の責任で行ってください。</li>
-                        <li>連携先である各 Misskey インスタンスの利用規約・ガイドラインに違反する行為は、本サービスの利用においても禁止します。</li>
-                    </ol>
-                </section>
-
-                <section class="space-y-2">
-                    <h4 class="font-bold text-base text-slate-900 dark:text-white">第4条（禁止事項）</h4>
-                    <p>ユーザーは、本サービスの利用にあたり、以下の行為を行ってはなりません。</p>
-                    <h5 class="font-semibold text-slate-900 dark:text-white pt-1">1. 安全に関わる行為</h5>
-                    <ul class="list-disc list-inside space-y-1">
-                        <li>自殺・自傷を助長、推奨、または示唆する行為・投稿</li>
-                        <li>他のユーザーや第三者への攻撃、脅迫、嫌がらせ、または他者の利用を妨げる行為</li>
-                        <li>過度な点滅や閲覧者に強い苦痛・障害を与える表現を含む投稿・送信</li>
-                    </ul>
-                    <h5 class="font-semibold text-slate-900 dark:text-white pt-1">2. プライバシー・セキュリティの侵害</h5>
-                    <ul class="list-disc list-inside space-y-1">
-                        <li>個人情報（氏名、住所、電話番号、非公開の連絡先・認証情報等）を本人の同意なく送信・投稿・公開する行為</li>
-                        <li>第三者になりすます行為、または正当な権限なく他者のアカウント・セッション・サーバーにアクセスする行為</li>
-                        <li>サーバーや外部 RSS 配信元・Misskey インスタンスに意図的に過大な負荷をかける行為、または個人利用の範囲を超える過度なクロール・データ収集行為</li>
-                    </ul>
-                    <h5 class="font-semibold text-slate-900 dark:text-white pt-1">3. スパム・不正利用・運営妨害</h5>
-                    <ul class="list-disc list-inside space-y-1">
-                        <li>短時間での連続ノート投稿や同一・類似コンテンツの大量送信など、スパムやタイムラインの汚染につながる行為</li>
-                        <li>運営者またはモデレーターを装う行為、虚偽の通報・問い合わせを行う行為、またはアカウント・利用制限を回避する行為</li>
-                        <li>スタッフ・運営者以外による、他ユーザーへの自主的な制裁・モデレーション行為</li>
-                    </ul>
-                    <h5 class="font-semibold text-slate-900 dark:text-white pt-1">4. 法令違反・不適切なコンテンツ</h5>
-                    <ul class="list-disc list-inside space-y-1">
-                        <li>法令に違反する行為、または違法行為を助長・誘発する内容の送信・投稿</li>
-                        <li>薬物の乱用・違法取引等に関連する不適切な投稿</li>
-                        <li>その他、運営者が公序良俗または本サービスの健全な運営に照らして不適切と判断する行為</li>
-                    </ul>
-                </section>
-
-                <section class="space-y-2">
-                    <h4 class="font-bold text-base text-slate-900 dark:text-white">第5条（RSS フィードおよび外部コンテンツの取り扱い）</h4>
-                    <ol class="list-decimal list-inside space-y-1">
-                        <li>本サービスは、ユーザーが指定した RSS / Atom フィード URL から記事情報を取得・表示します。取得される記事の内容、正確性、適法性、著作権等については、各配信元サイトに帰属し、運営者はこれらを保証するものではありません。</li>
-                        <li>記事内容や外部リンクの閲覧、および Misskey へのノート投稿は、ユーザー自身の判断と責任において行ってください。</li>
-                    </ol>
-                </section>
-
-                <section class="space-y-2">
-                    <h4 class="font-bold text-base text-slate-900 dark:text-white">第6条（免責事項）</h4>
-                    <ol class="list-decimal list-inside space-y-1">
-                        <li>本サービスは、通信環境、外部 RSS サーバー、Misskey インスタンス側の仕様変更・障害、またはシステムメンテナンス等により、予告なく一時停止、変更、または終了する場合があります。これによりユーザーに生じた損害について、運営者は一切の責任を負いません。</li>
-                        <li>ユーザー間、またはユーザーと第三者・外部サービスとの間で生じたトラブルや不利益について、運営者は一切の責任を負いません。</li>
-                        <li>日本国内外の文化的・法的差異に起因して、特定のコンテンツや表現がユーザーの居住国・地域において不快または違法とみなされる場合であっても、運営者は一切の責任を負いません。</li>
-                    </ol>
-                </section>
-
-                <section class="space-y-2">
-                    <h4 class="font-bold text-base text-slate-900 dark:text-white">第7条（違反時の措置）</h4>
-                    <p>ユーザーが本規約または関連ガイドラインに違反したと運営者が判断した場合、運営者は事前の通知なく、本サービスの利用停止、フィード・データの削除、アクセス制限その他必要と認める措置を講じることができます。</p>
-                </section>
-
-                <section class="space-y-2">
-                    <h4 class="font-bold text-base text-slate-900 dark:text-white">第8条（準拠法および合意管轄）</h4>
-                    <ol class="list-decimal list-inside space-y-1">
-                        <li>本規約の解釈および適用は、日本国の法令に準拠するものとします。</li>
-                        <li>本サービスに関連して生じた紛争については、運営者所在地を管轄する日本の裁判所を第一審の専属的合意管轄裁判所とします。</li>
-                    </ol>
-                </section>
-
                 <hr class="border-slate-200 dark:border-misskey-border">
                 <div class="space-y-1 text-xs font-semibold text-slate-500 dark:text-slate-400">
                     <p>運営管理者 @izumiharuto@misskey.io</p>
@@ -666,106 +563,32 @@
         </div>
     </div>
 
-    <!-- ==========================================
-         モーダル4: フォルダ作成・フィードフォルダ変更モーダル
-         ========================================== -->
-    <div id="folder-modal" class="hidden fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
-        <div class="bg-misskey-lightPanel dark:bg-misskey-panel rounded-2xl max-w-sm w-full p-6 border border-misskey-lightBorder dark:border-misskey-border shadow-2xl">
-            <div class="flex items-center justify-between mb-4">
-                <h3 class="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
-                    <i data-lucide="folder-plus" class="w-5 h-5 text-misskey"></i>
-                    <span>新しいフォルダを作成</span>
-                </h3>
-                <button onclick="closeCreateFolderModal()" class="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500">
-                    <i data-lucide="x" class="w-5 h-5"></i>
-                </button>
-            </div>
-            <form id="create-folder-form" class="space-y-4">
-                <div>
-                    <label class="block text-sm font-semibold text-slate-700 dark:text-slate-300 mb-1.5">フォルダ名</label>
-                    <input
-                        type="text"
-                        id="folder-name-input"
-                        required
-                        maxlength="40"
-                        placeholder="例: 技術ブログ、ニュース、Misskey"
-                        class="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-misskey-bg border border-slate-300 dark:border-misskey-border text-slate-900 dark:text-white focus:ring-2 focus:ring-misskey outline-none text-sm"
-                    >
-                </div>
-                <div class="flex justify-end gap-2 pt-1">
-                    <button type="button" onclick="closeCreateFolderModal()" class="px-4 py-2 rounded-xl text-sm font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800">
-                        キャンセル
-                    </button>
-                    <button type="submit" class="px-5 py-2 rounded-xl bg-misskey hover:bg-misskey-hover text-white text-sm font-semibold">
-                        作成する
-                    </button>
-                </div>
-            </form>
-        </div>
-    </div>
-
-    <div id="move-feed-modal" class="hidden fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
-        <div class="bg-misskey-lightPanel dark:bg-misskey-panel rounded-2xl max-w-sm w-full p-6 border border-misskey-lightBorder dark:border-misskey-border shadow-2xl">
-            <div class="flex items-center justify-between mb-4">
-                <h3 class="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
-                    <i data-lucide="folder-input" class="w-5 h-5 text-misskey"></i>
-                    <span>フォルダに移動</span>
-                </h3>
-                <button onclick="closeMoveFeedModal()" class="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500">
-                    <i data-lucide="x" class="w-5 h-5"></i>
-                </button>
-            </div>
-            <p id="move-feed-target-name" class="text-xs text-slate-500 dark:text-slate-400 mb-3 truncate"></p>
-            <form id="move-feed-form" class="space-y-4">
-                <select
-                    id="move-feed-folder-select"
-                    class="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-misskey-bg border border-slate-300 dark:border-misskey-border text-slate-900 dark:text-white focus:ring-2 focus:ring-misskey outline-none text-sm"
-                >
-                    <option value="">未分類（フォルダなし）</option>
-                </select>
-                <div class="flex justify-end gap-2 pt-1">
-                    <button type="button" onclick="closeMoveFeedModal()" class="px-4 py-2 rounded-xl text-sm font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800">
-                        キャンセル
-                    </button>
-                    <button type="submit" class="px-5 py-2 rounded-xl bg-misskey hover:bg-misskey-hover text-white text-sm font-semibold">
-                        保存
-                    </button>
-                </div>
-            </form>
-        </div>
-    </div>
-
     <script>
         /**
          * ============================================================================
-         * MiRSS - Misskey MiAuth連携 RSSリーダー (Light & Dark UI)
+         * MiRSS - Render API (FastAPI + SQLite) 連携版
          * ============================================================================
          */
 
+        const API_BASE_URL = 'https://mirss-v3-1-1.onrender.com';
+
         const state = {
-            user: null,           // { id, name, username, host, avatarUrl, token, isDemo }
-            folders: [],          // [{ id, name, collapsed }]
-            feeds: [],            // [{ id, title, url, folderId, lastCrawledAt }]
+            user: null,           // { user_key, misskey_user_id, username, display_name, host, avatar_url, is_demo }
+            feeds: [],            // [{ id, title, url, lastFetchedAt, createdAt }]
             articles: [],         // [{ id, feedId, title, link, description, pubDate, isRead, isStarred }]
-            currentFilter: 'all', // 'all' | 'unread' | 'starred' | 'folder:<id>' | feedId
+            currentFilter: 'all', // 'all' | 'unread' | 'starred' | feedId
             activeArticleId: null,
-            movingFeedId: null,
             isCrawling: false,
             lastCrawlAt: null,
             crawlTimerId: null
         };
 
-        const API_BASE_URL = 'https://mirss-v3-1-1.onrender.com';
-
-        const AUTH_STORAGE_KEY = 'mirss_auth_session';
-        const MIAUTH_PENDING_KEY = 'mirss_miauth_pending';
+        const AUTH_STORAGE_KEY = 'mirss_api_user_key';
+        const MIAUTH_PENDING_KEY = 'mirss_api_miauth_pending';
         const THEME_STORAGE_KEY = 'mirss_theme';
         const CRAWL_INTERVAL_KEY = 'mirss_crawl_interval_ms';
         const DEFAULT_CRAWL_INTERVAL_MS = 300000; // 5分ごと
-        const MAX_STORED_ARTICLES = 300;
-        const FETCH_TIMEOUT_MS = 10000;
 
-        // GDPR / UK GDPR 適用対象（EU加盟国27カ国 + 英国）
         const RESTRICTED_EU_UK_CODES = new Set([
             'AT', 'BE', 'BG', 'HR', 'CY', 'CZ', 'DK', 'EE', 'FI', 'FR',
             'DE', 'GR', 'HU', 'IE', 'IT', 'LV', 'LT', 'LU', 'MT', 'NL',
@@ -788,6 +611,75 @@
             'Atlantic/Madeira', 'Atlantic/Reykjavik'
         ]);
 
+        async function apiRequest(path, options = {}) {
+            const url = `${API_BASE_URL}${path}`;
+            const fetchOptions = {
+                method: options.method || 'GET',
+                headers: {
+                    ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+                    ...(options.headers || {})
+                },
+                ...(options.body ? { body: JSON.stringify(options.body) } : {})
+            };
+
+            const res = await fetch(url, fetchOptions);
+            let data = null;
+            try {
+                data = await res.json();
+            } catch (e) {
+                data = null;
+            }
+
+            if (!res.ok) {
+                const detail = (data && (data.detail || data.error)) || `HTTPエラー (${res.status})`;
+                throw new Error(detail);
+            }
+            return data;
+        }
+
+        function normalizeFeed(raw) {
+            return {
+                id: raw.id,
+                title: raw.title || raw.url,
+                url: raw.url,
+                lastFetchedAt: raw.last_fetched_at || raw.lastFetchedAt || null,
+                createdAt: raw.created_at || raw.createdAt || null
+            };
+        }
+
+        function normalizeArticle(raw) {
+            return {
+                id: raw.id,
+                feedId: raw.feed_id || raw.feedId,
+                title: raw.title || '無題の記事',
+                link: raw.link || '',
+                description: raw.description || '',
+                pubDate: raw.pub_date || raw.pubDate || new Date().toISOString(),
+                isRead: Boolean(raw.is_read ?? raw.isRead),
+                isStarred: Boolean(raw.is_starred ?? raw.isStarred)
+            };
+        }
+
+        function applySnapshot(snapshot) {
+            if (!snapshot) return;
+            if (snapshot.user) {
+                state.user = snapshot.user;
+                if (snapshot.user.user_key) {
+                    localStorage.setItem(AUTH_STORAGE_KEY, snapshot.user.user_key);
+                }
+            }
+            if (Array.isArray(snapshot.feeds)) {
+                state.feeds = snapshot.feeds.map(normalizeFeed);
+            }
+            if (Array.isArray(snapshot.articles)) {
+                state.articles = snapshot.articles.map(normalizeArticle);
+            }
+            if (snapshot.synced_at) {
+                state.lastCrawlAt = snapshot.synced_at;
+            }
+            updateCrawlStatusUI();
+        }
+
         function detectRestrictedEuUkRegion() {
             const params = new URLSearchParams(window.location.search);
             const forced = (params.get('force_451') || '').trim();
@@ -806,7 +698,7 @@
                     return tz;
                 }
             } catch (e) {
-                // タイムゾーン取得不可時は無視
+                // 無視
             }
 
             const langs = Array.isArray(navigator.languages) && navigator.languages.length > 0
@@ -838,7 +730,6 @@
             }
         }
 
-        // 指定コンテナ内のみアイコンを初期化（全DOM走査によるカクつき防止）
         function refreshIcons(rootEl = document) {
             if (!window.lucide) return;
             try {
@@ -855,9 +746,6 @@
             }
         }
 
-        /**
-         * 初期化処理（ページ読み込み時）
-         */
         window.addEventListener('DOMContentLoaded', async () => {
             initTheme();
             initCrawlIntervalUI();
@@ -871,27 +759,32 @@
 
             const urlParams = new URLSearchParams(window.location.search);
             const sessionParam = urlParams.get('session');
-            const pendingDataRaw = localStorage.getItem(MIAUTH_PENDING_KEY);
+            const pendingRaw = localStorage.getItem(MIAUTH_PENDING_KEY);
 
-            if (sessionParam && pendingDataRaw) {
+            let pendingSession = null;
+            if (pendingRaw) {
                 try {
-                    const pendingData = JSON.parse(pendingDataRaw);
-                    if (pendingData.sessionId === sessionParam) {
-                        await completeMiAuthCallback(pendingData.host, sessionParam);
-                        return;
-                    }
+                    pendingSession = JSON.parse(pendingRaw);
                 } catch (e) {
-                    console.error('MiAuthコールバック解析エラー:', e);
+                    localStorage.removeItem(MIAUTH_PENDING_KEY);
                 }
             }
 
-            const savedAuth = localStorage.getItem(AUTH_STORAGE_KEY);
-            if (savedAuth) {
+            const callbackSessionId = sessionParam || (pendingSession && pendingSession.session_id) || null;
+            if (callbackSessionId) {
+                await completeMiAuthCallback(callbackSessionId, pendingSession ? pendingSession.host : '');
+                return;
+            }
+
+            const savedUserKey = localStorage.getItem(AUTH_STORAGE_KEY);
+            if (savedUserKey) {
                 try {
-                    state.user = JSON.parse(savedAuth);
+                    const snapshot = await apiRequest(`/api/state?user_key=${encodeURIComponent(savedUserKey)}`);
+                    applySnapshot(snapshot);
                     enterApp();
                     return;
                 } catch (e) {
+                    console.warn('保存済みセッション復元失敗:', e);
                     localStorage.removeItem(AUTH_STORAGE_KEY);
                 }
             }
@@ -901,7 +794,7 @@
 
         /**
          * ============================================================================
-         * テーマ管理（ライトモード / ダークモード）
+         * テーマ管理
          * ============================================================================
          */
         function initTheme() {
@@ -955,25 +848,14 @@
 
         /**
          * ============================================================================
-         * MiAuth 認証ロジック
+         * 認証・セッション管理（Render API）
          * ============================================================================
          */
         function setInstance(domain) {
             document.getElementById('instance-input').value = domain;
         }
 
-        function generateUUID() {
-            if (window.crypto && crypto.randomUUID) {
-                return crypto.randomUUID();
-            }
-            return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function(c) {
-                const r = Math.random() * 16 | 0;
-                const v = c === 'x' ? r : (r & 0x3 | 0x8);
-                return v.toString(16);
-            });
-        }
-
-        document.getElementById('miauth-form').addEventListener('submit', (e) => {
+        document.getElementById('miauth-form').addEventListener('submit', async (e) => {
             e.preventDefault();
             let rawHost = document.getElementById('instance-input').value.trim();
             rawHost = rawHost.replace(/^https?:\/\//, '').replace(/\/+$/, '');
@@ -983,65 +865,54 @@
                 return;
             }
 
-            const sessionId = generateUUID();
-            const appName = encodeURIComponent('MiRSS (RSSリーダー)');
-            const callbackUrl = encodeURIComponent(window.location.origin + window.location.pathname);
-            const permissions = encodeURIComponent('read:account,write:notes');
-
-            localStorage.setItem(MIAUTH_PENDING_KEY, JSON.stringify({
-                host: rawHost,
-                sessionId: sessionId,
-                timestamp: Date.now()
-            }));
-
-            const miAuthUrl = `https://${rawHost}/miauth/${sessionId}?name=${appName}&callback=${callbackUrl}&permission=${permissions}`;
-            
-            showToast(`${rawHost} の認証画面へ移動します...`, 'info');
-            setTimeout(() => {
-                window.location.href = miAuthUrl;
-            }, 400);
-        });
-
-        async function completeMiAuthCallback(host, sessionId) {
-            document.getElementById('miauth-form').classList.add('hidden');
-            document.getElementById('auth-loading').classList.remove('hidden');
-            document.getElementById('auth-loading-host').textContent = `接続先: https://${host}`;
+            const callbackUrl = `${window.location.origin}${window.location.pathname}`;
 
             try {
-                const response = await fetch(`https://${host}/api/miauth/${sessionId}/check`, {
+                const data = await apiRequest('/api/miauth/start', {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({})
+                    body: {
+                        host: rawHost,
+                        callback_url: callbackUrl
+                    }
                 });
 
-                if (!response.ok) {
-                    throw new Error(`HTTPエラー: ${response.status}`);
-                }
+                localStorage.setItem(MIAUTH_PENDING_KEY, JSON.stringify({
+                    session_id: data.session_id,
+                    host: data.host
+                }));
 
-                const data = await response.json();
-
-                if (data && data.ok && data.user && data.token) {
-                    state.user = {
-                        id: data.user.id,
-                        name: data.user.name || data.user.username,
-                        username: data.user.username,
-                        host: host,
-                        avatarUrl: data.user.avatarUrl || `https://placehold.co/64x64/86b300/ffffff?text=${data.user.username[0].toUpperCase()}`,
-                        token: data.token,
-                        isDemo: false
-                    };
-
-                    localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(state.user));
-                    localStorage.removeItem(MIAUTH_PENDING_KEY);
-                    window.history.replaceState({}, document.title, window.location.pathname);
-
-                    showToast(`ようこそ、${state.user.name} さん！`, 'success');
-                    enterApp();
-                } else {
-                    throw new Error('MiAuthの認証確認に失敗しました。許可がキャンセルされた可能性があります。');
-                }
+                showToast(`${data.host} の認証画面へ移動します...`, 'info');
+                setTimeout(() => {
+                    window.location.href = data.auth_url;
+                }, 300);
             } catch (error) {
-                console.error('MiAuth Check Error:', error);
+                showToast(`認証開始エラー: ${error.message}`, 'error');
+            }
+        });
+
+        async function completeMiAuthCallback(sessionId, hostHint = '') {
+            document.getElementById('miauth-form').classList.add('hidden');
+            document.getElementById('auth-loading').classList.remove('hidden');
+            document.getElementById('auth-loading-host').textContent = hostHint ? `接続先: https://${hostHint}` : 'Render APIで検証中...';
+
+            try {
+                const authResult = await apiRequest('/api/miauth/callback', {
+                    method: 'POST',
+                    body: { session_id: sessionId }
+                });
+
+                localStorage.removeItem(MIAUTH_PENDING_KEY);
+                window.history.replaceState({}, document.title, window.location.pathname);
+
+                const userKey = authResult.user.user_key;
+                localStorage.setItem(AUTH_STORAGE_KEY, userKey);
+                const snapshot = await apiRequest(`/api/state?user_key=${encodeURIComponent(userKey)}`);
+                applySnapshot(snapshot);
+
+                showToast(`ようこそ、${state.user.display_name || state.user.username} さん！`, 'success');
+                enterApp();
+            } catch (error) {
+                console.error('MiAuth callback error:', error);
                 localStorage.removeItem(MIAUTH_PENDING_KEY);
                 window.history.replaceState({}, document.title, window.location.pathname);
 
@@ -1051,26 +922,30 @@
             }
         }
 
-        function loginDemoMode() {
-            state.user = {
-                id: 'demo_user_001',
-                name: 'example',
-                username: 'example',
-                host: 'misskey.io',
-                avatarUrl: 'https://placehold.co/80x80/86b300/ffffff?text=E',
-                token: 'demo_miauth_token_xyz',
-                isDemo: true
-            };
-            localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(state.user));
-            showToast('プレビューモードでログインしました', 'success');
-            enterApp();
+        async function loginDemoMode() {
+            const rawHost = (document.getElementById('instance-input').value || 'misskey.io').trim();
+            try {
+                const authResult = await apiRequest('/api/auth/demo', {
+                    method: 'POST',
+                    body: { host: rawHost }
+                });
+                const userKey = authResult.user.user_key;
+                localStorage.setItem(AUTH_STORAGE_KEY, userKey);
+
+                const snapshot = await apiRequest(`/api/state?user_key=${encodeURIComponent(userKey)}`);
+                applySnapshot(snapshot);
+
+                showToast('デモアカウントでログインしました', 'success');
+                enterApp();
+            } catch (error) {
+                showToast(`デモログイン失敗: ${error.message}`, 'error');
+            }
         }
 
         function logout() {
             stopRssCrawler();
             localStorage.removeItem(AUTH_STORAGE_KEY);
             state.user = null;
-            state.folders = [];
             state.feeds = [];
             state.articles = [];
             state.lastCrawlAt = null;
@@ -1080,11 +955,6 @@
             showToast('ログアウトしました', 'info');
         }
 
-        /**
-         * ============================================================================
-         * 画面遷移 & ユーザーデータ管理
-         * ============================================================================
-         */
         function showAuthView() {
             document.getElementById('app-view').classList.add('hidden');
             document.getElementById('auth-view').classList.remove('hidden');
@@ -1093,22 +963,24 @@
         }
 
         function enterApp() {
+            if (!state.user) return;
             document.getElementById('auth-view').classList.add('hidden');
             document.getElementById('app-view').classList.remove('hidden');
 
+            const displayName = state.user.display_name || state.user.username;
             const fullHandle = `@${state.user.username}@${state.user.host}`;
-            document.getElementById('user-name').textContent = state.user.name;
+            document.getElementById('user-name').textContent = displayName;
             document.getElementById('user-handle').textContent = fullHandle;
-            document.getElementById('dropdown-name').textContent = state.user.name;
+            document.getElementById('dropdown-name').textContent = displayName;
             document.getElementById('dropdown-handle').textContent = fullHandle;
-            
+
             const avatarEl = document.getElementById('user-avatar');
-            avatarEl.src = state.user.avatarUrl;
+            avatarEl.src = state.user.avatar_url || 'https://placehold.co/64x64/86b300/ffffff?text=M';
             avatarEl.onerror = () => {
                 avatarEl.src = 'https://placehold.co/64x64/86b300/ffffff?text=M';
             };
 
-            if (state.user.isDemo) {
+            if (state.user.is_demo) {
                 document.getElementById('demo-badge').classList.remove('hidden');
                 document.getElementById('exit-preview-btn').classList.remove('hidden');
             } else {
@@ -1116,58 +988,21 @@
                 document.getElementById('exit-preview-btn').classList.add('hidden');
             }
 
-            loadUserData();
+            updateCrawlStatusUI();
+            renderAll();
             startRssCrawler();
             refreshIcons(document.getElementById('app-view'));
         }
 
-        function getUserDataKey() {
-            return `mirss_data_${state.user.username}@${state.user.host}`;
-        }
-
-        function loadUserData() {
-            const raw = localStorage.getItem(getUserDataKey());
-            if (raw) {
-                try {
-                    const parsed = JSON.parse(raw);
-                    state.folders = Array.isArray(parsed.folders) ? parsed.folders : [];
-                    state.feeds = parsed.feeds || [];
-                    state.articles = parsed.articles || [];
-                    state.lastCrawlAt = parsed.lastCrawlAt || null;
-                } catch (e) {
-                    console.error('データ読み込みエラー:', e);
-                }
-            }
-
-            updateCrawlStatusUI();
-
-            if (state.feeds.length === 0) {
-                setupInitialSampleFeeds();
-            } else {
-                renderAll();
-            }
-        }
-
-        function saveUserData() {
+        async function syncWithApi() {
             if (!state.user) return;
             try {
-                const sorted = [...state.articles].sort((a, b) => new Date(b.pubDate) - new Date(a.pubDate));
-                const prioritized = [
-                    ...sorted.filter(a => a.isStarred || !a.isRead),
-                    ...sorted.filter(a => !a.isStarred && a.isRead)
-                ];
-                state.articles = prioritized.slice(0, MAX_STORED_ARTICLES);
-
-                localStorage.setItem(getUserDataKey(), JSON.stringify({
-                    folders: state.folders,
-                    feeds: state.feeds,
-                    articles: state.articles,
-                    lastCrawlAt: state.lastCrawlAt,
-                    updatedAt: new Date().toISOString()
-                }));
-            } catch (err) {
-                console.error('ローカルストレージ保存エラー:', err);
-                showToast('ストレージ容量制限のため保存に失敗しました', 'error');
+                const snapshot = await apiRequest(`/api/sync?user_key=${encodeURIComponent(state.user.user_key)}`);
+                applySnapshot(snapshot);
+                renderAll();
+                showToast('サーバーと同期しました', 'success');
+            } catch (error) {
+                showToast(`同期エラー: ${error.message}`, 'error');
             }
         }
 
@@ -1175,10 +1010,9 @@
             if (!state.user) return;
             const payload = {
                 app: 'MiRSS',
-                version: 2,
+                version: 3,
                 exportedAt: new Date().toISOString(),
-                account: `${state.user.username}@${state.user.host}`,
-                folders: state.folders,
+                user_key: state.user.user_key,
                 feeds: state.feeds,
                 articles: state.articles
             };
@@ -1192,18 +1026,9 @@
             showToast('バックアップファイルを書き出しました', 'success');
         }
 
-        // 初回登録時は空の状態からスタート（デフォルトフィードなし）
-        function setupInitialSampleFeeds() {
-            state.folders = [];
-            state.feeds = [];
-            state.articles = [];
-            saveUserData();
-            renderAll();
-        }
-
         /**
          * ============================================================================
-         * RSS 巡回スケジューラー（定期巡回・タブ復帰時補完・多重実行制御）
+         * RSS 巡回スケジューラー
          * ============================================================================
          */
         function getSavedCrawlIntervalMs() {
@@ -1279,162 +1104,16 @@
 
         /**
          * ============================================================================
-         * RSS フィード取得・パース処理（タイムアウト＆フォールバック付き）
+         * フィード・記事操作（Render API）
          * ============================================================================
          */
-        async function fetchWithTimeout(url, timeoutMs = FETCH_TIMEOUT_MS) {
-            const controller = new AbortController();
-            const timer = setTimeout(() => controller.abort(), timeoutMs);
-            try {
-                return await fetch(url, { signal: controller.signal });
-            } finally {
-                clearTimeout(timer);
-            }
-        }
-
-        async function fetchAndParseRSS(feedUrl) {
-            // 1. AllOrigins (get)
-            try {
-                const res = await fetchWithTimeout(`https://api.allorigins.win/get?url=${encodeURIComponent(feedUrl)}`);
-                if (res.ok) {
-                    const data = await res.json();
-                    if (data && data.contents) {
-                        return parseXmlFeed(data.contents, feedUrl);
-                    }
-                }
-            } catch (e) {
-                console.warn('AllOrigins get fallback:', e);
-            }
-
-            // 2. AllOrigins (raw)
-            try {
-                const res = await fetchWithTimeout(`https://api.allorigins.win/raw?url=${encodeURIComponent(feedUrl)}`);
-                if (res.ok) {
-                    const text = await res.text();
-                    if (text && text.includes('<')) {
-                        return parseXmlFeed(text, feedUrl);
-                    }
-                }
-            } catch (e) {
-                console.warn('AllOrigins raw fallback:', e);
-            }
-
-            // 3. rss2json API フォールバック
-            const r2jRes = await fetchWithTimeout(`https://api.rss2json.com/v1/api.json?rss_url=${encodeURIComponent(feedUrl)}`);
-            if (!r2jRes.ok) {
-                throw new Error('フィードの取得に失敗しました');
-            }
-            const r2jData = await r2jRes.json();
-            if (r2jData.status !== 'ok' || !Array.isArray(r2jData.items)) {
-                throw new Error('有効なRSS/Atomフィードを取得できませんでした');
-            }
-
-            const feedTitle = (r2jData.feed && r2jData.feed.title) ? r2jData.feed.title.trim() : feedUrl;
-            const items = r2jData.items.slice(0, 15).map((item, idx) => {
-                const rawDesc = stripHtml(item.description || item.content || '');
-                const rawId = item.guid || item.link || `${feedUrl}_${idx}`;
-                return {
-                    id: safeBase64Id(rawId),
-                    title: (item.title || '無題の記事').trim(),
-                    link: (item.link || '').trim(),
-                    description: rawDesc.slice(0, 400) + (rawDesc.length > 400 ? '...' : ''),
-                    pubDate: safeIsoDate(item.pubDate)
-                };
-            });
-
-            return { feedTitle, items };
-        }
-
-        function parseXmlFeed(xmlText, feedUrl) {
-            const parser = new DOMParser();
-            const xmlDoc = parser.parseFromString(xmlText, 'text/xml');
-
-            const parseError = xmlDoc.querySelector('parsererror');
-            if (parseError) {
-                throw new Error('有効なRSS/Atom形式ではありません');
-            }
-
-            const isAtom = xmlDoc.querySelector('feed') !== null;
-            let feedTitle = '';
-            const items = [];
-
-            if (isAtom) {
-                feedTitle = xmlDoc.querySelector('feed > title')?.textContent?.trim() || feedUrl;
-                const entries = xmlDoc.querySelectorAll('entry');
-                entries.forEach((entry, idx) => {
-                    if (idx >= 15) return;
-                    const title = entry.querySelector('title')?.textContent?.trim() || '無題の記事';
-                    const linkEl = entry.querySelector('link[rel="alternate"]') || entry.querySelector('link');
-                    const link = linkEl?.getAttribute('href') || '';
-                    const summary = entry.querySelector('summary, content')?.textContent || '';
-                    const updated = entry.querySelector('published, updated')?.textContent || new Date().toISOString();
-                    const rawId = entry.querySelector('id')?.textContent || link || `${feedUrl}_${idx}`;
-                    const cleanDesc = stripHtml(summary);
-
-                    items.push({
-                        id: safeBase64Id(rawId),
-                        title,
-                        link,
-                        description: cleanDesc.slice(0, 400) + (cleanDesc.length > 400 ? '...' : ''),
-                        pubDate: safeIsoDate(updated)
-                    });
-                });
-            } else {
-                feedTitle = xmlDoc.querySelector('channel > title')?.textContent?.trim() || feedUrl;
-                const itemNodes = xmlDoc.querySelectorAll('item');
-                itemNodes.forEach((item, idx) => {
-                    if (idx >= 15) return;
-                    const title = item.querySelector('title')?.textContent?.trim() || '無題の記事';
-                    const link = item.querySelector('link')?.textContent?.trim() || '';
-                    const desc = item.querySelector('description')?.textContent || '';
-                    const pubDateRaw = item.querySelector('pubDate')?.textContent || item.getElementsByTagName('dc:date')[0]?.textContent || new Date().toISOString();
-                    const rawId = item.querySelector('guid')?.textContent || link || `${feedUrl}_${idx}`;
-                    const cleanDesc = stripHtml(desc);
-
-                    items.push({
-                        id: safeBase64Id(rawId),
-                        title,
-                        link,
-                        description: cleanDesc.slice(0, 400) + (cleanDesc.length > 400 ? '...' : ''),
-                        pubDate: safeIsoDate(pubDateRaw)
-                    });
-                });
-            }
-
-            return { feedTitle, items };
-        }
-
-        function safeBase64Id(str) {
-            try {
-                return btoa(encodeURIComponent(str)).slice(0, 32);
-            } catch (e) {
-                return 'art_' + Math.random().toString(36).slice(2, 12);
-            }
-        }
-
-        function safeIsoDate(raw) {
-            const d = new Date(raw);
-            return isNaN(d.getTime()) ? new Date().toISOString() : d.toISOString();
-        }
-
-        function stripHtml(html) {
-            const tmp = document.createElement('div');
-            tmp.innerHTML = html;
-            return (tmp.textContent || tmp.innerText || '').replace(/\s+/g, ' ').trim();
-        }
-
         document.getElementById('add-feed-form').addEventListener('submit', async (e) => {
             e.preventDefault();
-            const urlInput = document.getElementById('feed-url-input');
-            const folderSelect = document.getElementById('feed-folder-select');
-            const feedUrl = urlInput.value.trim();
-            const folderId = folderSelect ? folderSelect.value : '';
-            if (!feedUrl) return;
+            if (!state.user) return;
 
-            if (state.feeds.some(f => f.url === feedUrl)) {
-                showToast('このフィードは既に登録されています', 'error');
-                return;
-            }
+            const urlInput = document.getElementById('feed-url-input');
+            const feedUrl = urlInput.value.trim();
+            if (!feedUrl) return;
 
             const submitBtn = document.getElementById('add-feed-submit-btn');
             const originalText = submitBtn.innerHTML;
@@ -1442,32 +1121,21 @@
             submitBtn.innerHTML = `<div class="animate-spin rounded-full h-4 w-4 border-2 border-white border-t-transparent"></div><span>取得中...</span>`;
 
             try {
-                const { feedTitle, items } = await fetchAndParseRSS(feedUrl);
-                const newFeedId = 'feed_' + Date.now();
-                const crawledIso = new Date().toISOString();
-
-                state.feeds.push({ id: newFeedId, title: feedTitle, url: feedUrl, folderId, lastCrawledAt: crawledIso });
-
-                items.forEach(item => {
-                    if (!state.articles.some(a => a.link === item.link && a.feedId === newFeedId)) {
-                        state.articles.push({
-                            ...item,
-                            feedId: newFeedId,
-                            isRead: false,
-                            isStarred: false
-                        });
+                const created = await apiRequest('/api/feeds', {
+                    method: 'POST',
+                    body: {
+                        user_key: state.user.user_key,
+                        url: feedUrl
                     }
                 });
 
-                state.lastCrawlAt = crawledIso;
-                updateCrawlStatusUI();
-                saveUserData();
+                const snapshot = await apiRequest(`/api/state?user_key=${encodeURIComponent(state.user.user_key)}`);
+                applySnapshot(snapshot);
                 renderAll();
                 closeAddFeedModal();
                 urlInput.value = '';
-                showToast(`「${feedTitle}」を追加しました（${items.length}件の記事）`, 'success');
+                showToast(`「${created.feed.title}」を追加しました（${created.added_articles}件の新着記事）`, 'success');
             } catch (error) {
-                console.error(error);
                 showToast(`取得失敗: ${error.message}`, 'error');
             } finally {
                 submitBtn.disabled = false;
@@ -1477,7 +1145,7 @@
 
         async function refreshAllFeeds(options = {}) {
             const silent = Boolean(options && options.silent);
-            if (state.feeds.length === 0) return;
+            if (!state.user || state.feeds.length === 0) return;
             if (state.isCrawling) {
                 if (!silent) showToast('現在フィードを巡回中です...', 'info');
                 return;
@@ -1487,40 +1155,25 @@
             const btn = document.getElementById('refresh-btn');
             if (btn) btn.classList.add('animate-spin', 'text-misskey');
 
-            let addedCount = 0;
-            const crawledIso = new Date().toISOString();
-
             try {
-                for (const feed of state.feeds) {
-                    try {
-                        const { items } = await fetchAndParseRSS(feed.url);
-                        feed.lastCrawledAt = crawledIso;
-                        items.forEach(item => {
-                            const exists = state.articles.some(a => a.feedId === feed.id && (a.id === item.id || a.link === item.link));
-                            if (!exists) {
-                                state.articles.push({
-                                    ...item,
-                                    feedId: feed.id,
-                                    isRead: false,
-                                    isStarred: false
-                                });
-                                addedCount++;
-                            }
-                        });
-                    } catch (e) {
-                        console.warn(`フィード巡回スキップ (${feed.title}):`, e);
-                    }
-                }
+                const res = await apiRequest('/api/feeds/refresh', {
+                    method: 'POST',
+                    body: { user_key: state.user.user_key }
+                });
 
-                state.lastCrawlAt = crawledIso;
-                updateCrawlStatusUI();
-                saveUserData();
+                const snapshot = await apiRequest(`/api/state?user_key=${encodeURIComponent(state.user.user_key)}`);
+                applySnapshot(snapshot);
                 renderAll();
 
+                const addedCount = res.added_articles || 0;
                 if (!silent) {
                     showToast(addedCount > 0 ? `${addedCount}件の新しい記事を取得しました！` : '最新の状態です', 'success');
                 } else if (addedCount > 0) {
                     showToast(`自動巡回で ${addedCount}件の新着記事を取得しました`, 'success');
+                }
+            } catch (error) {
+                if (!silent) {
+                    showToast(`更新失敗: ${error.message}`, 'error');
                 }
             } finally {
                 state.isCrawling = false;
@@ -1528,165 +1181,36 @@
             }
         }
 
-        function deleteFeed(feedId, event) {
+        async function deleteFeed(feedId, event) {
             event.stopPropagation();
+            if (!state.user) return;
             const feed = state.feeds.find(f => f.id === feedId);
             if (!feed) return;
 
-            state.feeds = state.feeds.filter(f => f.id !== feedId);
-            state.articles = state.articles.filter(a => a.feedId !== feedId);
-            if (state.currentFilter === feedId) state.currentFilter = 'all';
-
-            saveUserData();
-            renderAll();
-            showToast(`「${feed.title}」を削除しました`, 'info');
-        }
-
-        /**
-         * ============================================================================
-         * フォルダ管理ロジック
-         * ============================================================================
-         */
-        function createFolder(name) {
-            const trimmed = name.trim();
-            if (!trimmed) return;
-            if (state.folders.some(f => f.name === trimmed)) {
-                showToast('同じ名前のフォルダが既に存在します', 'error');
-                return;
-            }
-            state.folders.push({
-                id: 'folder_' + Date.now() + '_' + Math.random().toString(36).slice(2, 5),
-                name: trimmed,
-                collapsed: false
-            });
-            saveUserData();
-            renderSidebar();
-            showToast(`フォルダ「${trimmed}」を作成しました`, 'success');
-        }
-
-        function toggleFolderCollapse(folderId, event) {
-            if (event) event.stopPropagation();
-            const folder = state.folders.find(f => f.id === folderId);
-            if (!folder) return;
-            folder.collapsed = !folder.collapsed;
-            saveUserData();
-            renderSidebar();
-        }
-
-        function deleteFolder(folderId, event) {
-            if (event) event.stopPropagation();
-            const folder = state.folders.find(f => f.id === folderId);
-            if (!folder) return;
-            state.feeds.forEach(feed => {
-                if (feed.folderId === folderId) feed.folderId = '';
-            });
-            state.folders = state.folders.filter(f => f.id !== folderId);
-            if (state.currentFilter === `folder:${folderId}`) {
-                state.currentFilter = 'all';
-            }
-            saveUserData();
-            renderAll();
-            showToast(`フォルダ「${folder.name}」を削除しました（中のフィードは未分類へ移動）`, 'info');
-        }
-
-        function openCreateFolderModal() {
-            document.getElementById('folder-name-input').value = '';
-            const modal = document.getElementById('folder-modal');
-            modal.classList.remove('hidden');
-            refreshIcons(modal);
-            document.getElementById('folder-name-input').focus();
-        }
-
-        function closeCreateFolderModal() {
-            document.getElementById('folder-modal').classList.add('hidden');
-        }
-
-        document.getElementById('create-folder-form').addEventListener('submit', (e) => {
-            e.preventDefault();
-            createFolder(document.getElementById('folder-name-input').value);
-            closeCreateFolderModal();
-        });
-
-        function populateFolderSelect(selectEl, selectedId = '') {
-            if (!selectEl) return;
-            selectEl.innerHTML = '<option value="">未分類（フォルダなし）</option>';
-            state.folders.forEach(folder => {
-                const opt = document.createElement('option');
-                opt.value = folder.id;
-                opt.textContent = folder.name;
-                if (folder.id === selectedId) opt.selected = true;
-                selectEl.appendChild(opt);
-            });
-        }
-
-        function openMoveFeedModal(feedId, event) {
-            if (event) event.stopPropagation();
-            const feed = state.feeds.find(f => f.id === feedId);
-            if (!feed) return;
-            state.movingFeedId = feedId;
-            document.getElementById('move-feed-target-name').textContent = `対象フィード: ${feed.title}`;
-            populateFolderSelect(document.getElementById('move-feed-folder-select'), feed.folderId || '');
-            const modal = document.getElementById('move-feed-modal');
-            modal.classList.remove('hidden');
-            refreshIcons(modal);
-        }
-
-        function closeMoveFeedModal() {
-            document.getElementById('move-feed-modal').classList.add('hidden');
-            state.movingFeedId = null;
-        }
-
-        document.getElementById('move-feed-form').addEventListener('submit', (e) => {
-            e.preventDefault();
-            if (!state.movingFeedId) return;
-            const feed = state.feeds.find(f => f.id === state.movingFeedId);
-            if (feed) {
-                feed.folderId = document.getElementById('move-feed-folder-select').value;
-                saveUserData();
+            try {
+                await apiRequest(`/api/feeds/${encodeURIComponent(feedId)}?user_key=${encodeURIComponent(state.user.user_key)}`, {
+                    method: 'DELETE'
+                });
+                if (state.currentFilter === feedId) {
+                    state.currentFilter = 'all';
+                }
+                const snapshot = await apiRequest(`/api/state?user_key=${encodeURIComponent(state.user.user_key)}`);
+                applySnapshot(snapshot);
                 renderAll();
-                showToast('フィードのフォルダを変更しました', 'success');
+                showToast(`「${feed.title}」を削除しました`, 'info');
+            } catch (error) {
+                showToast(`削除失敗: ${error.message}`, 'error');
             }
-            closeMoveFeedModal();
-        });
+        }
 
         /**
          * ============================================================================
-         * UI レンダリング & インタラクション
+         * UI レンダリング & 記事状態更新（Render API）
          * ============================================================================
          */
         function renderAll() {
             renderSidebar();
             renderArticles();
-        }
-
-        function buildFeedRowElement(feed, indented = false) {
-            const feedUnread = state.articles.filter(a => a.feedId === feed.id && !a.isRead).length;
-            const isActive = state.currentFilter === feed.id;
-
-            const itemEl = document.createElement('div');
-            itemEl.onclick = () => selectFilter(feed.id);
-            itemEl.className = `group flex items-center justify-between ${indented ? 'pl-7 pr-2.5' : 'px-3'} py-2 rounded-xl text-sm cursor-pointer ${
-                isActive 
-                ? 'bg-misskey/15 text-misskey font-semibold' 
-                : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
-            }`;
-
-            itemEl.innerHTML = `
-                <div class="flex items-center gap-2 min-w-0 flex-1">
-                    <i data-lucide="rss" class="w-3.5 h-3.5 shrink-0 ${isActive ? 'text-misskey' : 'text-slate-400'}"></i>
-                    <span class="truncate">${escapeHtml(feed.title)}</span>
-                </div>
-                <div class="flex items-center gap-1 ml-1.5 shrink-0">
-                    ${feedUnread > 0 ? `<span class="text-xs px-1.5 py-0.5 rounded-full bg-misskey/20 text-misskey font-bold">${feedUnread}</span>` : ''}
-                    <button onclick="openMoveFeedModal('${feed.id}', event)" title="フォルダに移動" class="opacity-0 group-hover:opacity-100 p-1 rounded-lg hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-400 hover:text-misskey">
-                        <i data-lucide="folder-input" class="w-3.5 h-3.5"></i>
-                    </button>
-                    <button onclick="deleteFeed('${feed.id}', event)" title="フィードを削除" class="opacity-0 group-hover:opacity-100 p-1 rounded-lg hover:bg-red-100 dark:hover:bg-red-900/40 text-slate-400 hover:text-red-500">
-                        <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
-                    </button>
-                </div>
-            `;
-            return itemEl;
         }
 
         function renderSidebar() {
@@ -1708,55 +1232,37 @@
             const feedListEl = document.getElementById('feed-list');
             feedListEl.innerHTML = '';
 
-            if (state.feeds.length === 0 && state.folders.length === 0) {
+            if (state.feeds.length === 0) {
                 feedListEl.innerHTML = `<p class="text-xs text-slate-400 px-3 py-2">フィードが登録されていません</p>`;
                 return;
             }
 
             const fragment = document.createDocumentFragment();
-            const validFolderIds = new Set(state.folders.map(f => f.id));
+            state.feeds.forEach(feed => {
+                const feedUnread = state.articles.filter(a => a.feedId === feed.id && !a.isRead).length;
+                const isActive = state.currentFilter === feed.id;
 
-            state.folders.forEach(folder => {
-                const folderFeeds = state.feeds.filter(f => f.folderId === folder.id);
-                const folderFeedIds = new Set(folderFeeds.map(f => f.id));
-                const folderUnread = state.articles.filter(a => folderFeedIds.has(a.feedId) && !a.isRead).length;
-                const isFolderActive = state.currentFilter === `folder:${folder.id}`;
-
-                const folderHeader = document.createElement('div');
-                folderHeader.onclick = () => selectFilter(`folder:${folder.id}`);
-                folderHeader.className = `group flex items-center justify-between px-2.5 py-2 rounded-xl text-sm cursor-pointer ${
-                    isFolderActive
-                    ? 'bg-misskey/15 text-misskey font-semibold'
-                    : 'text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 font-medium'
+                const itemEl = document.createElement('div');
+                itemEl.onclick = () => selectFilter(feed.id);
+                itemEl.className = `group flex items-center justify-between px-3 py-2 rounded-xl text-sm cursor-pointer ${
+                    isActive 
+                    ? 'bg-misskey/15 text-misskey font-semibold' 
+                    : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
                 }`;
 
-                folderHeader.innerHTML = `
-                    <div class="flex items-center gap-1.5 min-w-0 flex-1">
-                        <button onclick="toggleFolderCollapse('${folder.id}', event)" title="開閉" class="p-0.5 rounded hover:bg-slate-200/70 dark:hover:bg-slate-700 text-slate-400">
-                            <i data-lucide="${folder.collapsed ? 'chevron-right' : 'chevron-down'}" class="w-3.5 h-3.5"></i>
-                        </button>
-                        <i data-lucide="${folder.collapsed ? 'folder' : 'folder-open'}" class="w-4 h-4 shrink-0 ${isFolderActive ? 'text-misskey' : 'text-amber-500'}"></i>
-                        <span class="truncate">${escapeHtml(folder.name)}</span>
+                itemEl.innerHTML = `
+                    <div class="flex items-center gap-2 min-w-0 flex-1">
+                        <i data-lucide="rss" class="w-3.5 h-3.5 shrink-0 ${isActive ? 'text-misskey' : 'text-slate-400'}"></i>
+                        <span class="truncate">${escapeHtml(feed.title)}</span>
                     </div>
                     <div class="flex items-center gap-1 ml-1.5 shrink-0">
-                        ${folderUnread > 0 ? `<span class="text-xs px-1.5 py-0.5 rounded-full bg-misskey/20 text-misskey font-bold">${folderUnread}</span>` : ''}
-                        <button onclick="deleteFolder('${folder.id}', event)" title="フォルダを削除" class="opacity-0 group-hover:opacity-100 p-1 rounded-lg hover:bg-red-100 dark:hover:bg-red-900/40 text-slate-400 hover:text-red-500">
+                        ${feedUnread > 0 ? `<span class="text-xs px-1.5 py-0.5 rounded-full bg-misskey/20 text-misskey font-bold">${feedUnread}</span>` : ''}
+                        <button onclick="deleteFeed('${feed.id}', event)" title="フィードを削除" class="opacity-0 group-hover:opacity-100 p-1 rounded-lg hover:bg-red-100 dark:hover:bg-red-900/40 text-slate-400 hover:text-red-500">
                             <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
                         </button>
                     </div>
                 `;
-                fragment.appendChild(folderHeader);
-
-                if (!folder.collapsed) {
-                    folderFeeds.forEach(feed => {
-                        fragment.appendChild(buildFeedRowElement(feed, true));
-                    });
-                }
-            });
-
-            const uncategorizedFeeds = state.feeds.filter(f => !f.folderId || !validFolderIds.has(f.folderId));
-            uncategorizedFeeds.forEach(feed => {
-                fragment.appendChild(buildFeedRowElement(feed, false));
+                fragment.appendChild(itemEl);
             });
 
             feedListEl.appendChild(fragment);
@@ -1765,18 +1271,11 @@
 
         function renderArticles() {
             const searchQuery = document.getElementById('search-input').value.toLowerCase().trim();
-            const isFolderFilter = typeof state.currentFilter === 'string' && state.currentFilter.startsWith('folder:');
-            const targetFolderId = isFolderFilter ? state.currentFilter.slice('folder:'.length) : null;
-            const folderFeedIdSet = isFolderFilter
-                ? new Set(state.feeds.filter(f => f.folderId === targetFolderId).map(f => f.id))
-                : null;
-            
+
             const filtered = state.articles.filter(article => {
                 if (state.currentFilter === 'unread' && article.isRead) return false;
                 if (state.currentFilter === 'starred' && !article.isStarred) return false;
-                if (isFolderFilter) {
-                    if (!folderFeedIdSet.has(article.feedId)) return false;
-                } else if (!['all', 'unread', 'starred'].includes(state.currentFilter) && article.feedId !== state.currentFilter) {
+                if (!['all', 'unread', 'starred'].includes(state.currentFilter) && article.feedId !== state.currentFilter) {
                     return false;
                 }
                 if (searchQuery) {
@@ -1790,7 +1289,7 @@
             const titleEl = document.getElementById('current-view-title');
             const subEl = document.getElementById('current-view-subtitle');
             const crawlSuffix = state.lastCrawlAt
-                ? ` • 最終巡回 ${new Date(state.lastCrawlAt).toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' })}`
+                ? ` • 最終同期 ${new Date(state.lastCrawlAt).toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' })}`
                 : '';
 
             if (state.currentFilter === 'all') {
@@ -1802,10 +1301,6 @@
             } else if (state.currentFilter === 'starred') {
                 titleEl.textContent = 'お気に入り';
                 subEl.textContent = `保存済み ${filtered.length} 件${crawlSuffix}`;
-            } else if (isFolderFilter) {
-                const folder = state.folders.find(f => f.id === targetFolderId);
-                titleEl.textContent = folder ? `フォルダ: ${folder.name}` : 'フォルダ';
-                subEl.textContent = `${folderFeedIdSet.size} フィード • ${filtered.length} 件の記事${crawlSuffix}`;
             } else {
                 const feed = state.feeds.find(f => f.id === state.currentFilter);
                 titleEl.textContent = feed ? feed.title : 'フィード';
@@ -1888,65 +1383,81 @@
             }
         }
 
-        function toggleRead(articleId, event) {
-            if (event) event.stopPropagation();
-            const article = state.articles.find(a => a.id === articleId);
-            if (article) {
-                article.isRead = !article.isRead;
-                saveUserData();
-                renderAll();
-            }
-        }
-
-        function toggleStar(articleId, event) {
-            if (event) event.stopPropagation();
-            const article = state.articles.find(a => a.id === articleId);
-            if (article) {
-                article.isStarred = !article.isStarred;
-                saveUserData();
-                renderAll();
-                if (state.activeArticleId === articleId) {
-                    updateModalStarIcon(article.isStarred);
-                }
-            }
-        }
-
-        function markAllAsRead() {
-            let changed = false;
-            const isFolderFilter = typeof state.currentFilter === 'string' && state.currentFilter.startsWith('folder:');
-            const targetFolderId = isFolderFilter ? state.currentFilter.slice('folder:'.length) : null;
-            const folderFeedIdSet = isFolderFilter
-                ? new Set(state.feeds.filter(f => f.folderId === targetFolderId).map(f => f.id))
-                : null;
-
-            state.articles.forEach(a => {
-                const matches =
-                    state.currentFilter === 'all' ||
-                    state.currentFilter === 'unread' ||
-                    (isFolderFilter && folderFeedIdSet.has(a.feedId)) ||
-                    a.feedId === state.currentFilter;
-                if (matches && !a.isRead) {
-                    a.isRead = true;
-                    changed = true;
+        async function updateArticleStateOnApi(articleId, patch) {
+            if (!state.user) return;
+            const res = await apiRequest('/api/articles/state', {
+                method: 'PATCH',
+                body: {
+                    user_key: state.user.user_key,
+                    article_id: articleId,
+                    ...patch
                 }
             });
-            if (changed) {
-                saveUserData();
+            if (res && res.article) {
+                const updated = normalizeArticle(res.article);
+                state.articles = state.articles.map(a => a.id === articleId ? updated : a);
+            }
+            if (res && res.synced_at) {
+                state.lastCrawlAt = res.synced_at;
+                updateCrawlStatusUI();
+            }
+        }
+
+        async function toggleRead(articleId, event) {
+            if (event) event.stopPropagation();
+            const article = state.articles.find(a => a.id === articleId);
+            if (!article) return;
+
+            try {
+                await updateArticleStateOnApi(articleId, { is_read: !article.isRead });
+                renderAll();
+            } catch (error) {
+                showToast(`既読更新失敗: ${error.message}`, 'error');
+            }
+        }
+
+        async function toggleStar(articleId, event) {
+            if (event) event.stopPropagation();
+            const article = state.articles.find(a => a.id === articleId);
+            if (!article) return;
+
+            try {
+                await updateArticleStateOnApi(articleId, { is_starred: !article.isStarred });
+                renderAll();
+                const current = state.articles.find(a => a.id === articleId);
+                if (state.activeArticleId === articleId && current) {
+                    updateModalStarIcon(current.isStarred);
+                }
+            } catch (error) {
+                showToast(`お気に入り更新失敗: ${error.message}`, 'error');
+            }
+        }
+
+        async function markAllAsRead() {
+            if (!state.user) return;
+            try {
+                await apiRequest('/api/articles/mark-all-read', {
+                    method: 'POST',
+                    body: {
+                        user_key: state.user.user_key,
+                        filter_type: state.currentFilter
+                    }
+                });
+                const snapshot = await apiRequest(`/api/state?user_key=${encodeURIComponent(state.user.user_key)}`);
+                applySnapshot(snapshot);
                 renderAll();
                 showToast('すべての記事を既読にしました', 'success');
+            } catch (error) {
+                showToast(`一括既読失敗: ${error.message}`, 'error');
             }
         }
 
         /**
          * ============================================================================
-         * モーダル操作 & Misskeyへのノート投稿機能
+         * モーダル操作 & Misskeyノート投稿（Render API）
          * ============================================================================
          */
         function openAddFeedModal() {
-            const defaultFolderId = (typeof state.currentFilter === 'string' && state.currentFilter.startsWith('folder:'))
-                ? state.currentFilter.slice('folder:'.length)
-                : '';
-            populateFolderSelect(document.getElementById('feed-folder-select'), defaultFolderId);
             document.getElementById('add-feed-modal').classList.remove('hidden');
             document.getElementById('feed-url-input').focus();
         }
@@ -1969,27 +1480,31 @@
             document.getElementById('terms-modal').classList.add('hidden');
         }
 
-        function openArticleModal(articleId) {
+        async function openArticleModal(articleId) {
             const article = state.articles.find(a => a.id === articleId);
             if (!article) return;
 
             state.activeArticleId = articleId;
 
             if (!article.isRead) {
-                article.isRead = true;
-                saveUserData();
-                renderAll();
+                try {
+                    await updateArticleStateOnApi(articleId, { is_read: true });
+                    renderAll();
+                } catch (e) {
+                    console.warn('既読反映失敗:', e);
+                }
             }
 
-            const feed = state.feeds.find(f => f.id === article.feedId);
+            const currentArticle = state.articles.find(a => a.id === articleId) || article;
+            const feed = state.feeds.find(f => f.id === currentArticle.feedId);
             document.getElementById('modal-feed-title').textContent = feed ? feed.title : 'RSSフィード';
-            document.getElementById('modal-article-title').textContent = article.title;
-            document.getElementById('modal-article-date').innerHTML = `<i data-lucide="clock" class="w-3.5 h-3.5"></i><span>${new Date(article.pubDate).toLocaleString('ja-JP')}</span>`;
-            document.getElementById('modal-article-content').textContent = article.description || '本文のプレビューがありません。「元記事を開く」から全文をご覧ください。';
-            document.getElementById('modal-external-link').href = article.link || '#';
+            document.getElementById('modal-article-title').textContent = currentArticle.title;
+            document.getElementById('modal-article-date').innerHTML = `<i data-lucide="clock" class="w-3.5 h-3.5"></i><span>${new Date(currentArticle.pubDate).toLocaleString('ja-JP')}</span>`;
+            document.getElementById('modal-article-content').textContent = currentArticle.description || '本文のプレビューがありません。「元記事を開く」から全文をご覧ください。';
+            document.getElementById('modal-external-link').href = currentArticle.link || '#';
             document.getElementById('misskey-note-comment').value = '';
 
-            updateModalStarIcon(article.isStarred);
+            updateModalStarIcon(currentArticle.isStarred);
 
             const modal = document.getElementById('article-modal');
             modal.classList.remove('hidden');
@@ -2026,37 +1541,24 @@
             if (!article || !state.user) return;
 
             const comment = document.getElementById('misskey-note-comment').value.trim();
-            const noteText = `${comment ? comment + '\n\n' : ''}${article.title}\n${article.link}`;
-
             const btn = document.getElementById('share-misskey-btn');
             const originalHtml = btn.innerHTML;
             btn.disabled = true;
             btn.innerHTML = `<div class="animate-spin rounded-full h-4 w-4 border-2 border-white border-t-transparent"></div><span>送信中...</span>`;
 
             try {
-                if (state.user.isDemo) {
-                    await new Promise(r => setTimeout(r, 400));
-                    showToast('【プレビュー】Misskeyにノートを投稿しました！', 'success');
-                    document.getElementById('misskey-note-comment').value = '';
-                } else {
-                    const res = await fetch(`https://${state.user.host}/api/notes/create`, {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({
-                            i: state.user.token,
-                            text: noteText
-                        })
-                    });
-
-                    if (!res.ok) {
-                        throw new Error(`APIエラー (${res.status})`);
+                const res = await apiRequest('/api/misskey/note', {
+                    method: 'POST',
+                    body: {
+                        user_key: state.user.user_key,
+                        article_id: article.id,
+                        comment
                     }
+                });
 
-                    showToast(`${state.user.host} にノートを投稿しました！`, 'success');
-                    document.getElementById('misskey-note-comment').value = '';
-                }
+                showToast(res.demo ? '【デモ】ノート投稿を処理しました！' : `${state.user.host} にノートを投稿しました！`, 'success');
+                document.getElementById('misskey-note-comment').value = '';
             } catch (error) {
-                console.error('Misskeyノート投稿エラー:', error);
                 showToast(`ノート投稿に失敗しました: ${error.message}`, 'error');
             } finally {
                 btn.disabled = false;
